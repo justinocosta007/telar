@@ -69,7 +69,9 @@ class TelaTV : Casca
         AbaMudou += delegate { Redesenhar(); };
         Conectar += endereco => ConectarEndereco(endereco);
         AbrirMenu += delegate { MostrarMenu(); };
-        DefinirAbas("Encontrados", "Sessões Recentes", "Favoritos");
+        DefinirAbas("Em casa", "Sessões Recentes", "Favoritos", "Fora de casa (outra cidade)");
+        // aberto pelo PC Forte em "Acessar outro PC": começa nos PCs de fora de casa
+        if (Environment.GetCommandLineArgs().Contains("--acessar")) Shown += delegate { EscolherAba(3); };
 
         relogio.Tick += delegate
         {
@@ -167,7 +169,8 @@ class TelaTV : Casca
         IEnumerable<PcInfo> quais =
             abaAtual == 1 ? lista.Where(p => p.Ultimo > 0).OrderByDescending(p => p.Ultimo) :
             abaAtual == 2 ? lista.Where(p => p.Favorito).OrderBy(p => p.Nome) :
-            lista.OrderByDescending(p => p.Online).ThenByDescending(p => p.Ligado).ThenBy(p => p.Nome);
+            abaAtual == 3 ? lista.Where(p => Util.Tailscale(p.Ip)).OrderByDescending(p => p.Online).ThenBy(p => p.Nome) :
+            lista.Where(p => !Util.Tailscale(p.Ip)).OrderByDescending(p => p.Online).ThenByDescending(p => p.Ligado).ThenBy(p => p.Nome);
         quais = quais.ToList();
         // só refaz os cartões se algo mudou (refazer à toa deixava a janela pesada)
         string marca = abaAtual + "|" + procurando + "|" + string.Join(";", quais.Select(p => p.Ip + p.Nome + p.Online + p.Ligado + p.Ocupado + p.Favorito).ToArray());
@@ -179,7 +182,7 @@ class TelaTV : Casca
         {
             string l1, selo; Color corSelo;
             if (pc.Ocupado) { l1 = "Conectando..."; selo = "Conectando"; corSelo = Cores.Laranja; }
-            else if (pc.Online) { l1 = Util.Tailscale(pc.Ip) ? "Fora de casa · modo trabalho" : "Pronto · clique para jogar"; selo = "Online"; corSelo = Cores.Verde; }
+            else if (pc.Online) { l1 = Util.Tailscale(pc.Ip) ? "Outra cidade · clique para controlar" : "Pronto · clique para jogar"; selo = "Online"; corSelo = Cores.Verde; }
             else if (pc.Ligado) { l1 = "PC ligado, mas o TELAR não responde nele"; selo = "TELAR desligado"; corSelo = Cores.Laranja; }
             else { l1 = procurando ? "Procurando..." : "Desligado ou fora da rede"; selo = "Offline"; corSelo = Cinza; }
             var c = NovoCartao(pc.Nome, l1, pc.Ip + (pc.Favorito ? "  ★" : ""), pc.Online ? Cores.DoNome(pc.Nome) : Color.FromArgb(78, 78, 78),
@@ -202,7 +205,10 @@ class TelaTV : Casca
             c.ContextMenuStrip = menu;
         }
         if (cartoes.Controls.Count == 0)
-            TextoVazio(abaAtual == 1 ? "Os PCs em que você jogar vão aparecer aqui." :
+            TextoVazio(abaAtual == 3 ? (File.Exists(App.TailscaleExe) && Util.IpTailscale() != "" ?
+                           (procurando ? "Procurando PCs de outra cidade..." : "Nenhum PC de fora ainda. Na outra casa, rode o TELAR-Acesso-Remoto.exe e abra aqui o link que a pessoa mandar.") :
+                           "Para ver PCs de outra cidade, ligue o Tailscale neste PC: menu ☰ → PCs de outra cidade (Tailscale).") :
+                       abaAtual == 1 ? "Os PCs em que você jogar vão aparecer aqui." :
                        abaAtual == 2 ? "Clique com o botão direito num PC e escolha \"Adicionar aos favoritos\"." :
                        procurando ? "Procurando o PC Forte na rede..." :
                        "Nenhum PC Forte encontrado. Confira se o TELAR está instalado e ligado nele, ou digite o endereço lá em cima.");
