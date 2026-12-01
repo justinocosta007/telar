@@ -80,9 +80,35 @@ class TelaTV : Casca
         FormClosing += delegate { Salvar(); };
         Shown += delegate
         {
-            if (!File.Exists(App.ClienteExe)) MessageBox.Show(this, "Falta o receptor do TELAR. Rode o TELAR-Setup.exe de novo.", "TELAR");
+            if (!File.Exists(App.ClienteExe)) BaixarReceptor();
             Procurar(); relogio.Start();
         };
+    }
+
+    void LigarTailscale()
+    {
+        using (var j = new JanelaTailscale()) j.ShowDialog(this);
+        ultimaCompleta = DateTime.MinValue;
+        Procurar(true);
+    }
+
+    // PC Forte que veio da versão antiga pela atualização sozinha não tem o receptor: baixa o instalador novo
+    void BaixarReceptor()
+    {
+        if (MessageBox.Show(this, "Para acessar outro PC falta o receptor do TELAR.\n\nBaixar e instalar agora? (uns 80 MB; o Windows pede permissão)", "TELAR", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        Aviso("Baixando o TELAR completo...", Cores.Laranja);
+        string papel = cfg.Get("papel") == "forte" ? "--forte" : "--tv";
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                string arq = Path.Combine(Path.GetTempPath(), "TELAR-Setup.exe");
+                using (var w = new System.Net.WebClient()) w.DownloadFile("https://github.com/justinocosta007/telar/releases/latest/download/TELAR-Setup.exe", arq);
+                Process.Start(new ProcessStartInfo(arq, papel) { UseShellExecute = true, Verb = "runas" });
+                BeginInvoke((Action)(() => Close()));
+            }
+            catch (Exception e) { App.AnotarErro(e); try { BeginInvoke((Action)(() => Aviso("Não consegui baixar: " + e.Message, Cores.Vermelho))); } catch { } }
+        });
     }
 
     string G(string chave, string padrao) { string v = cfg.Get("tv." + chave); return v == "" ? padrao : v; }
@@ -99,6 +125,7 @@ class TelaTV : Casca
         var m = new ContextMenuStrip();
         m.Items.Add("Configurações", null, delegate { MostrarConfig(); });
         m.Items.Add("Adicionar PC pelo endereço...", null, delegate { AdicionarManual(); });
+        m.Items.Add("PCs de outra cidade (Tailscale)...", null, delegate { LigarTailscale(); });
         m.Items.Add("Procurar PCs agora", null, delegate { Procurar(); });
         m.Items.Add("Como usar", null, delegate { Ajuda(); });
         m.Show(bMenu, new Point(bMenu.Width - m.Width, bMenu.Height));

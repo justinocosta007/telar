@@ -19,6 +19,12 @@ static class Setup
         Directory.CreateDirectory(App.Pasta);
         // TELAR-Setup.exe --forte / --tv já começa a instalar sem perguntar
         string papel = args.Contains("--forte") ? "forte" : args.Contains("--tv") ? "tv" : "";
+        // TELAR-Acesso-Remoto.exe (mesmo instalador com outro nome): o PC de um amigo que vai ser acessado
+        // de outra cidade. Instala como PC Forte e, ao abrir, já liga o Tailscale e mostra o link para mandar.
+        if (Path.GetFileName(Application.ExecutablePath).ToLowerInvariant().Contains("remoto") || args.Contains("--remoto"))
+        {
+            papel = "forte"; TelaSetup.Remoto = true;
+        }
         Application.Run(new TelaSetup(papel));
         return 0;
     }
@@ -29,6 +35,7 @@ class TelaSetup : Janela
     readonly Button bForte, bTV;
     readonly Label lPasso;
     readonly TextBox log;
+    public static bool Remoto;
 
     public TelaSetup(string papelDireto) : base("Instalar TELAR", 520, 430)
     {
@@ -87,11 +94,9 @@ class TelaSetup : Janela
                     Extrair(zip, "drivers/", Path.Combine(raizPF, "drivers"));
                     Extrair(zip, "LICENCAS.txt", raizPF);
                 }
-                else
-                {
-                    Passo("Copiando o receptor...");
-                    Extrair(zip, "cliente/", Path.Combine(App.PastaPrograma, "cliente"));
-                }
+                // o receptor vai nos dois: o PC Forte também acessa outros PCs (ex.: o de um amigo pelo Tailscale)
+                Passo("Copiando o receptor...");
+                Extrair(zip, "cliente/", Path.Combine(App.PastaPrograma, "cliente"));
             }
 
             string telar = Path.Combine(App.PastaPrograma, "TELAR.exe");
@@ -112,6 +117,7 @@ class TelaSetup : Janela
 
             var cfg = Config.Carregar();
             cfg.Set("papel", papel);
+            if (Remoto) cfg.Set("forte.ligarTailscale", "1");
             cfg.Salvar();
             Instalacao.Registrar();
             Log("  Atalhos criados na área de trabalho e no menu Iniciar");

@@ -23,7 +23,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 9;
+    public const int Versao = 10;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -69,6 +69,9 @@ static class App
         if (cfg.Get("papel") == "") cfg.Set("papel", EscolherPapel.Perguntar());
         if (cfg.Get("papel") == "") return 0;
         cfg.Salvar();
+
+        // PC Forte acessando outro PC (ex.: o PC de um amigo em outra cidade, pelo Tailscale)
+        if (args.Contains("--acessar")) { Application.Run(new TelaTV(cfg)); return 0; }
 
         if (cfg.Get("papel") == "forte")
         {
@@ -389,11 +392,14 @@ static class Util
             string meu = IpLocal();
             if (meu != "") { string b = meu.Substring(0, meu.LastIndexOf('.') + 1); for (int i = 1; i < 255; i++) if (b + i != meu) alvos.Add(b + i); }
             if (File.Exists(App.TailscaleExe))
+            {
+                string eu = IpTailscale();
                 foreach (var l in Rodar(App.TailscaleExe, "status", 5000).Split('\n'))
                 {
                     var m = System.Text.RegularExpressions.Regex.Match(l, @"^\s*(100\.\d+\.\d+\.\d+)\s");
-                    if (m.Success) alvos.Add(m.Groups[1].Value);
+                    if (m.Success && m.Groups[1].Value != eu && !l.Contains("offline")) alvos.Add(m.Groups[1].Value);
                 }
+            }
         }
         var achados = new List<string>();
         // poucos de cada vez: não abre centenas de conexões juntas
@@ -411,6 +417,159 @@ static class Util
         if (!File.Exists(App.TailscaleExe)) return "";
         string o = Rodar(App.TailscaleExe, "ip -4", 5000).Trim();
         return o.StartsWith("100.") ? o.Split('\n')[0].Trim() : "";
+    }
+
+    // abre o TELAR que acessa outro PC (receptor), mesmo neste PC Forte
+    public static void AbrirAcesso()
+    {
+        try { Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--acessar") { UseShellExecute = false }); }
+        catch (Exception e) { App.AnotarErro(e); }
+    }
+}
+
+// Tailscale: rede privada que liga PCs de casas diferentes pela internet (só os aparelhos da sua conta).
+// O TELAR baixa o instalador oficial, instala e mostra o link de entrar. O link pode ser aberto em
+// qualquer PC: o amigo manda o link para o dono da conta, que entra e o PC do amigo passa a aparecer.
+class JanelaTailscale : Form
+{
+    readonly Label lStatus = new Label { Dock = DockStyle.Top, Height = 92, Padding = new Padding(16, 14, 16, 0), ForeColor = App.Texto };
+    readonly TextBox tLink = new TextBox { ReadOnly = true, Visible = false };
+    readonly Button bCopiar = new Button { Text = "Copiar link", Visible = false };
+    readonly Button bAbrir = new Button { Text = "Abrir o link aqui", Visible = false };
+    readonly Button bFechar = new Button { Text = "Fechar" };
+    Process login;
+    volatile bool fechou;
+
+    public JanelaTailscale()
+    {
+        Text = "TELAR · Acesso pela internet (Tailscale)";
+        Font = new Font("Segoe UI", 10f);
+        BackColor = App.Fundo; ForeColor = App.Texto;
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(560, 230);
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        tLink.SetBounds(16, 104, 528, 28); tLink.BackColor = App.Cartao; tLink.ForeColor = App.Texto;
+        foreach (var b in new[] { bCopiar, bAbrir, bFechar }) { b.FlatStyle = FlatStyle.Flat; b.BackColor = App.Cinza; b.ForeColor = App.Texto; b.Height = 34; }
+        bCopiar.SetBounds(16, 176, 150, 34); bAbrir.SetBounds(176, 176, 170, 34); bFechar.SetBounds(444, 176, 100, 34);
+        bCopiar.BackColor = App.Fora;
+        bCopiar.Click += delegate { try { Clipboard.SetText(tLink.Text); bCopiar.Text = "Copiado!"; } catch { } };
+        bAbrir.Click += delegate { try { Process.Start(tLink.Text); } catch { } };
+        bFechar.Click += delegate { Close(); };
+        Controls.AddRange(new Control[] { tLink, bCopiar, bAbrir, bFechar, lStatus });
+        Shown += delegate { new Thread(Trabalhar) { IsBackground = true }.Start(); };
+        FormClosed += delegate { fechou = true; try { if (login != null && !login.HasExited) login.Kill(); } catch { } };
+    }
+
+    void Status(string s) { if (fechou) return; try { BeginInvoke((Action)(() => lStatus.Text = s)); } catch { } }
+
+    void Trabalhar()
+    {
+        try
+        {
+            if (!File.Exists(App.TailscaleExe))
+            {
+                Status("Baixando o Tailscale (site oficial)...");
+                string arq = Path.Combine(Path.GetTempPath(), "telar-tailscale.msi");
+                Baixar("https://pkgs.tailscale.com/stable/tailscale-setup-latest-" + (Environment.Is64BitOperatingSystem ? "amd64" : "x86") + ".msi", arq);
+                if (!AssinadoPelaTailscale(arq)) { Status("O arquivo baixado não tem a assinatura da Tailscale. Não instalei. Tente de novo mais tarde."); return; }
+                Status("Instalando o Tailscale... (o Windows pede permissão: clique em Sim)");
+                using (var p = Process.Start(new ProcessStartInfo("msiexec.exe", "/i \"" + arq + "\" /quiet /norestart TS_UNATTENDEDMODE=always") { UseShellExecute = true, Verb = "runas" })) p.WaitForExit();
+                for (int i = 0; i < 60 && !File.Exists(App.TailscaleExe); i++) Thread.Sleep(1000);
+                if (!File.Exists(App.TailscaleExe)) { Status("O Tailscale não foi instalado. Clique de novo para tentar."); return; }
+                Thread.Sleep(4000); // o serviço do Tailscale sobe logo depois
+            }
+            string ip = Util.IpTailscale();
+            if (ip != "") { Pronto(ip); return; }
+
+            Status("Pedindo o link para entrar no Tailscale...");
+            for (int i = 0; i < 900 && !fechou; i++)
+            {
+                // logo depois de instalar o serviço ainda está subindo e o pedido falha: pede de novo
+                if (login == null || login.HasExited) PedirLink();
+                if (link == "")
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(Util.Rodar(App.TailscaleExe, "status", 5000), @"https://login\.tailscale\.com/\S+");
+                    if (m.Success) MostrarLink(m.Value);
+                }
+                Thread.Sleep(2000);
+                ip = Util.IpTailscale();
+                if (ip != "") { Pronto(ip); return; }
+            }
+        }
+        catch (Exception e) { App.AnotarErro(e); Status("Não deu certo: " + e.Message); }
+    }
+
+    void PedirLink()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(App.TailscaleExe, "up --unattended") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            login = Process.Start(psi);
+            DataReceivedEventHandler ler = (s, e) =>
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(e.Data ?? "", @"https://login\.tailscale\.com/\S+");
+                if (m.Success) MostrarLink(m.Value);
+            };
+            login.OutputDataReceived += ler; login.ErrorDataReceived += ler;
+            login.BeginOutputReadLine(); login.BeginErrorReadLine();
+        }
+        catch (Exception e) { App.AnotarErro(e); }
+    }
+
+    volatile string link = "";
+
+    void MostrarLink(string url)
+    {
+        if (fechou || url == link) return;
+        link = url;
+        try
+        {
+            BeginInvoke((Action)(() =>
+            {
+                lStatus.Text = "Abra este link e entre na conta do Tailscale de quem vai acessar este PC.\n" +
+                    "Se você é o amigo, copie o link e mande para quem vai acessar (WhatsApp): ele abre no PC dele e pronto.";
+                tLink.Text = url; tLink.Visible = bCopiar.Visible = bAbrir.Visible = true;
+            }));
+        }
+        catch { }
+    }
+
+    void Pronto(string ip)
+    {
+        if (fechou) return;
+        try
+        {
+            BeginInvoke((Action)(() =>
+            {
+                lStatus.Text = "Pronto: este PC está no Tailscale (" + ip + ").\nAgora ele aparece no TELAR dos outros PCs da mesma conta, em qualquer cidade. Pode fechar.";
+                lStatus.ForeColor = App.Ok; tLink.Visible = bCopiar.Visible = bAbrir.Visible = false;
+            }));
+        }
+        catch { }
+    }
+
+    // baixa conferindo o certificado do site de verdade (o resto do TELAR aceita o certificado próprio do motor)
+    static void Baixar(string url, string arq)
+    {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.ServerCertificateValidationCallback = (s, c, ch, e) => e == System.Net.Security.SslPolicyErrors.None;
+        req.UserAgent = "TELAR"; req.Timeout = 60000;
+        using (var r = req.GetResponse()) using (var i = r.GetResponseStream()) using (var o = File.Create(arq)) i.CopyTo(o);
+    }
+
+    static bool AssinadoPelaTailscale(string arq)
+    {
+        try
+        {
+            var c = new System.Security.Cryptography.X509Certificates.X509Certificate2(System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(arq));
+            if (!c.Subject.Contains("Tailscale")) return false;
+            var ch = new System.Security.Cryptography.X509Certificates.X509Chain();
+            ch.ChainPolicy.RevocationMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
+            ch.ChainPolicy.VerificationFlags = System.Security.Cryptography.X509Certificates.X509VerificationFlags.IgnoreNotTimeValid;
+            return ch.Build(c);
+        }
+        catch { return false; }
     }
 }
 
@@ -970,6 +1129,7 @@ class TelaForte : Casca
         var mb = new ContextMenuStrip();
         mb.Items.Add("Abrir o TELAR", null, delegate { MostrarJanela(); });
         mb.Items.Add("Encerrar a transmissão agora", null, delegate { Encerrar(); });
+        mb.Items.Add("Acessar outro PC...", null, delegate { Util.AbrirAcesso(); });
         mb.Items.Add(new ToolStripSeparator());
         mb.Items.Add("Sair do TELAR", null, delegate { Sair(); });
         bandeja.ContextMenuStrip = mb;
@@ -991,6 +1151,12 @@ class TelaForte : Casca
             inicio.Stop(); inicio.Dispose();
             Atualizar(); vigia.Start(); relogioStatus.Start();
             AjustarMotorSozinho();
+            // instalado pelo TELAR-Acesso-Remoto.exe: já liga o Tailscale e mostra o link para mandar a quem vai acessar
+            if (cfg.Get("forte.ligarTailscale") == "1")
+            {
+                cfg.Set("forte.ligarTailscale", ""); cfg.Salvar();
+                if (Util.IpTailscale() == "") LigarTailscale();
+            }
         };
         inicio.Start();
         EscutarOutraJanela();
@@ -1048,6 +1214,8 @@ class TelaForte : Casca
     void MostrarMenu()
     {
         var m = new ContextMenuStrip();
+        m.Items.Add("Acessar outro PC (de outra casa ou da rede)", null, delegate { Util.AbrirAcesso(); });
+        m.Items.Add("Acesso pela internet (Tailscale)", null, delegate { LigarTailscale(); });
         m.Items.Add("Encerrar a transmissão agora", null, delegate { Encerrar(); });
         m.Items.Add("Atualizar status", null, delegate { Atualizar(); });
         m.Items.Add("Reparar motor (só se der problema)", null, delegate { Preparar(); });
@@ -1065,6 +1233,13 @@ class TelaForte : Casca
             "Deixe o TELAR ligado aqui: ele fica perto do relógio e abre sozinho quando o Windows liga.\n\n" +
             "Encerrar a transmissão: pelo menu ☰ ou pelo ícone perto do relógio. A TV continua conectada para jogar de novo depois.",
             "Como usar o TELAR");
+    }
+
+    void LigarTailscale()
+    {
+        MostrarJanela();
+        using (var j = new JanelaTailscale()) j.ShowDialog(this);
+        Atualizar();
     }
 
     void Encerrar()
@@ -1134,7 +1309,10 @@ class TelaForte : Casca
             cm.Selo = motorOk ? "Online" : "Offline"; cm.CorSelo = motorOk ? Cores.Verde : Color.FromArgb(150, 150, 150);
             cm.Click += delegate { Atualizar(); };
             NovoCartao("Endereço em casa", ipCasa == "" ? "..." : ipCasa, "Conecta sozinho, sem código", Cores.Cartoes[3], Cartao.Desenho.Rede);
-            NovoCartao("Fora de casa", ipTs != "" ? ipTs : "opcional: Tailscale", "Trabalho remoto · sem código", Cores.Cartoes[4], Cartao.Desenho.Rede);
+            var cf = NovoCartao("Pela internet", ipTs != "" ? ipTs : "Clique para ligar", ipTs != "" ? "Tailscale ligado · outra cidade" : "Tailscale: acesso de outra cidade", Cores.Cartoes[4], Cartao.Desenho.Rede);
+            cf.Selo = ipTs != "" ? "Online" : "Desligado"; cf.CorSelo = ipTs != "" ? Cores.Verde : Color.FromArgb(150, 150, 150);
+            cf.Click += delegate { LigarTailscale(); };
+            NovoCartao("Acessar outro PC", "Abrir", "Controlar o PC de outra pessoa", Cores.Cartoes[2], Cartao.Desenho.Pc).Click += delegate { Util.AbrirAcesso(); };
             NovoCartao("Controle", driverControle ? "Driver instalado" : "Conferindo...", "Xbox e PlayStation na TV", Cores.Cartoes[1], Cartao.Desenho.Controle);
             int online = aparelhos.Count(a => aparelhoLigado.ContainsKey(a[1]) && aparelhoLigado[a[1]]);
             NovoCartao("Aparelhos conectados", aparelhos.Count == 0 ? "nenhum ainda" : aparelhos.Count + (aparelhos.Count == 1 ? " PC da TV" : " PCs da TV") + (online > 0 ? " · " + online + " online" : ""), "Ver, encerrar ou esquecer", Cores.Cartoes[0], Cartao.Desenho.Pc)

@@ -23,6 +23,14 @@ Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informa
 
 O TELAR do PC Forte abre sozinho quando o Windows liga e fica perto do relógio (fechar a janela não desliga ele). Por ali dá para **encerrar a transmissão** sem desconectar a TV.
 
+## Acessar o PC de alguém em outra cidade
+
+1. A pessoa baixa e roda o [TELAR-Acesso-Remoto.exe](https://github.com/justinocosta007/telar/releases/latest/download/TELAR-Acesso-Remoto.exe). Ele instala o TELAR, liga o Tailscale (rede privada grátis pela internet) e mostra um link.
+2. Ela manda o link para você (WhatsApp). Você abre o link no seu PC e entra na sua conta do Tailscale: o PC dela entra na sua rede.
+3. No seu TELAR: **Acessar outro PC**. O PC dela aparece como **Online**; clique para controlar (mouse, teclado, tela inteira). Na primeira vez, ligue o Tailscale no seu PC também pelo cartão **Pela internet**.
+
+Na rede de casa nada muda.
+
 Durante a transmissão: `Ctrl+Alt+Shift+Q` sai, `Ctrl+Alt+Shift+S` mostra as estatísticas, `Ctrl+Alt+Shift+Z` solta o mouse.
 
 ## Qualidade

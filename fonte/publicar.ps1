@@ -42,7 +42,9 @@ if ($push -ne 0) { "O envio pelo Git falhou."; Stop-Transcript | Out-Null; exit 
 if ($LASTEXITCODE -eq 0) {
   "  a Release v$versao já existe (não reenvia o mesmo instalador)"
 } else {
-  & $gh release create "v$versao" "$root\TELAR-Setup.exe" --repo $repo --title "TELAR v$versao" --notes "Instalador único do TELAR. Rode nos dois PCs: escolha PC Forte na sala e PC da TV na TV. Tudo vai dentro do instalador; não precisa instalar mais nada." --latest
+  # o mesmo instalador com outro nome: no PC de um amigo em outra cidade, instala como PC Forte e já liga o Tailscale
+  Copy-Item "$root\TELAR-Setup.exe" "$root\TELAR-Acesso-Remoto.exe" -Force
+  & $gh release create "v$versao" "$root\TELAR-Setup.exe" "$root\TELAR-Acesso-Remoto.exe" --repo $repo --title "TELAR v$versao" --notes "TELAR-Setup.exe: instalador único. Rode nos dois PCs: escolha PC Forte na sala e PC da TV na TV. TELAR-Acesso-Remoto.exe: para o PC de alguém em outra cidade que você vai acessar e controlar; instala e liga o acesso pela internet (Tailscale) sozinho." --latest
 }
 "PRONTO"
 Stop-Transcript | Out-Null
