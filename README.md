@@ -25,11 +25,14 @@ O TELAR do PC Forte abre sozinho quando o Windows liga e fica perto do relógio 
 
 ## Acessar o PC de alguém em outra cidade
 
-1. A pessoa baixa e roda o [TELAR-Acesso-Remoto.exe](https://github.com/justinocosta007/telar/releases/latest/download/TELAR-Acesso-Remoto.exe). Ele instala o TELAR, liga o Tailscale (rede privada grátis pela internet) e mostra um link.
-2. Ela manda o link para você (WhatsApp). Você abre o link no seu PC e entra na sua conta do Tailscale: o PC dela entra na sua rede.
-3. No seu TELAR: **Acessar outro PC**. O PC dela aparece como **Online**; clique para controlar (mouse, teclado, tela inteira). Na primeira vez, ligue o Tailscale no seu PC também pelo cartão **Pela internet**.
+Igual ao AnyDesk, só que a pessoa só faz alguma coisa **uma vez**:
 
-Na rede de casa nada muda.
+1. A pessoa roda o [TELAR-Acesso-Remoto.exe](https://github.com/justinocosta007/telar/releases/latest/download/TELAR-Acesso-Remoto.exe) (ou o TELAR-Setup.exe escolhendo **PC Forte** e clicando em **Pela internet**). Aparece um **código** grande, e ela te passa esse código.
+2. No seu TELAR: **➦ Convidar** (ao lado de "Este dispositivo") → digite o código e o nome → **Convidar** → no navegador, **Connect**.
+3. Clique no PC dela (aba **Fora de casa**). Na primeira vez aparece no PC dela "**Fulano quer controlar este computador**" → ela clica em **Aceitar**.
+4. Pronto: daí em diante você entra sempre que o PC dela estiver ligado, sem código e sem pedir nada. Acesso integral (tela, áudio, teclado, mouse, programas de administrador), 1440p a 60 fps. Sem ligação direta pela internet, o TELAR baixa a taxa sozinho para não travar.
+
+No PC Forte as abas separam **Rede de casa** (o PC da TV) e **Fora de casa** (os PCs dos amigos, Online/Offline, clique para entrar). Na rede de casa nada muda. Na primeira vez, ligue a internet no seu PC pelo cartão **Pela internet** (entra com a sua conta do Tailscale). No [painel do Tailscale](https://login.tailscale.com/admin/machines) use **Disable key expiry** nos PCs dos amigos para nunca expirar.
 
 Durante a transmissão: `Ctrl+Alt+Shift+Q` sai, `Ctrl+Alt+Shift+S` mostra as estatísticas, `Ctrl+Alt+Shift+Z` solta o mouse.
 

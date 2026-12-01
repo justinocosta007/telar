@@ -23,7 +23,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 11;
+    public const int Versao = 12;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -91,6 +91,18 @@ static class App
         return 0;
     }
 
+    // registro curto do que acontece com os pedidos de acesso (para achar problema no PC de um amigo)
+    public static void Anotar(string m)
+    {
+        try
+        {
+            string arq = Path.Combine(Pasta, "acessos.txt");
+            if (File.Exists(arq) && new FileInfo(arq).Length > 200000) File.Delete(arq);
+            File.AppendAllText(arq, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + m + "\r\n");
+        }
+        catch { }
+    }
+
     public static void AnotarErro(Exception e)
     {
         if (e == null) return;
@@ -115,8 +127,20 @@ class Config
         return c;
     }
     public string Get(string k) { string v; return d.TryGetValue(k, out v) ? v : ""; }
-    public void Set(string k, string v) { d[k] = v ?? ""; }
-    public void Salvar() { File.WriteAllLines(Arq, d.Select(p => p.Key + "=" + p.Value).ToArray(), Encoding.UTF8); }
+    readonly HashSet<string> mudou = new HashSet<string>();
+    public void Set(string k, string v) { d[k] = v ?? ""; mudou.Add(k); }
+    // grava só o que esta cópia mudou por cima do arquivo atual: duas janelas do TELAR abertas
+    // (PC Forte + Acessar outro PC) não apagam o que a outra salvou
+    public void Salvar()
+    {
+        lock (typeof(Config))
+        {
+            var atual = Carregar();
+            foreach (var k in mudou) atual.d[k] = d[k];
+            foreach (var p in atual.d) if (!mudou.Contains(p.Key)) d[p.Key] = p.Value;
+            File.WriteAllLines(Arq, atual.d.Select(p => p.Key + "=" + p.Value).ToArray(), Encoding.UTF8);
+        }
+    }
 }
 
 // ---------------- atalhos, registro em "Aplicativos instalados" e desinstalação ----------------
@@ -419,11 +443,172 @@ static class Util
         return o.StartsWith("100.") ? o.Split('\n')[0].Trim() : "";
     }
 
-    // abre o TELAR que acessa outro PC (receptor), mesmo neste PC Forte
-    public static void AbrirAcesso()
+    // nome do aparelho no Tailscale ("justin2025"), pela lista do "tailscale status"
+    public static string NomeTailscale(string ip)
     {
-        try { Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--acessar") { UseShellExecute = false }); }
+        if (!File.Exists(App.TailscaleExe)) return "";
+        foreach (var l in Rodar(App.TailscaleExe, "status", 5000).Split('\n'))
+        {
+            var p = l.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length >= 2 && p[0] == ip) return p[1].ToUpperInvariant();
+        }
+        return "";
+    }
+
+    // "tailscale ping" abre o caminho até o PC de lá e diz se ficou direto ou por um servidor intermediário (DERP)
+    static readonly Dictionary<string, bool> intermediario = new Dictionary<string, bool>();
+    public static void CaminhoTailscale(string ip)
+    {
+        if (!File.Exists(App.TailscaleExe)) return;
+        string o = Rodar(App.TailscaleExe, "ping -c 10 --timeout 2s " + ip, 25000);
+        bool direto = System.Text.RegularExpressions.Regex.IsMatch(o, @"pong from .* via \d+\.\d+\.\d+\.\d+:\d+") || System.Text.RegularExpressions.Regex.IsMatch(o, @"pong from .* via \[");
+        bool derp = o.Contains("via DERP");
+        lock (intermediario) intermediario[ip] = derp && !direto;
+        App.Anotar("caminho até " + ip + ": " + (direto ? "direto" : derp ? "servidor intermediário (DERP)" : "sem resposta") + " | " + o.Trim().Split('\n').Last().Trim());
+    }
+    public static bool TailscaleIntermediario(string ip) { lock (intermediario) { bool v; return intermediario.TryGetValue(ip, out v) && v; } }
+
+    // os aparelhos do Tailscale agora (para achar o que acabou de entrar)
+    public static List<string> IpsTailscale()
+    {
+        var r = new List<string>();
+        if (!File.Exists(App.TailscaleExe)) return r;
+        foreach (var l in Rodar(App.TailscaleExe, "status", 5000).Split('\n'))
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(l, @"^\s*(100\.\d+\.\d+\.\d+)\s");
+            if (m.Success) r.Add(m.Groups[1].Value);
+        }
+        return r;
+    }
+
+    // abre o TELAR que acessa outro PC (receptor), mesmo neste PC Forte
+    public static void AbrirAcesso() { AbrirAcesso(""); }
+    // com ip: já entra direto naquele PC (clique no cartão do PC de fora)
+    public static void AbrirAcesso(string ip)
+    {
+        try { Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--acessar" + (ip != "" ? " --ip " + ip : "")) { UseShellExecute = false }); }
         catch (Exception e) { App.AnotarErro(e); }
+    }
+}
+
+// janela simples no estilo do TELAR, base das janelas de Convidar e de Aceitar
+class JanelaSimples : Form
+{
+    public JanelaSimples(string titulo, int w, int h)
+    {
+        Text = titulo; Font = new Font("Segoe UI", 10f); BackColor = App.Fundo; ForeColor = App.Texto;
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent; ClientSize = new Size(w, h);
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+    }
+    protected Label Texto(string t, int x, int y, int w, int h, float tam, Color cor, bool negrito)
+    {
+        var l = new Label { Text = t, Bounds = new Rectangle(x, y, w, h), ForeColor = cor, Font = new Font(negrito ? "Segoe UI Semibold" : "Segoe UI", tam) };
+        Controls.Add(l); return l;
+    }
+    protected Button Botao(string t, int x, int y, int w, Color fundo)
+    {
+        var b = new Button { Text = t, Bounds = new Rectangle(x, y, w, 36), FlatStyle = FlatStyle.Flat, BackColor = fundo, ForeColor = App.Texto, Cursor = Cursors.Hand };
+        b.FlatAppearance.BorderSize = 0; Controls.Add(b); return b;
+    }
+}
+
+// no PC de lá, igual ao AnyDesk: "JUSTIN2025 quer controlar este computador" - Aceitar / Recusar.
+// Aceitou uma vez, fica valendo para sempre (não pergunta de novo).
+class JanelaPedido : JanelaSimples
+{
+    public bool Aceitou;
+    public JanelaPedido(string quem) : base("TELAR · Pedido de acesso", 520, 250)
+    {
+        TopMost = true;
+        Texto("Pedido de acesso", 22, 16, 470, 34, 16f, App.Texto, false);
+        Texto(quem + " quer controlar este computador.", 22, 62, 470, 26, 12f, Cores.Laranja, true);
+        Texto("Acesso integral: ver a tela, ouvir o áudio, usar o teclado e o mouse e abrir programas, inclusive os de administrador.\n" +
+              "Aceitando, ele pode entrar sempre que quiser, sem perguntar de novo.", 22, 96, 476, 80, 9.5f, App.Apagado, false);
+        var bSim = Botao("Aceitar", 270, 192, 110, Cores.Verde);
+        var bNao = Botao("Recusar", 390, 192, 110, App.Cinza);
+        bSim.Click += delegate { Aceitou = true; Close(); };
+        bNao.Click += delegate { Close(); };
+        AcceptButton = bSim;
+        // ninguém respondeu em 2 minutos: recusa (o pedido do outro lado também já desistiu)
+        var t = new System.Windows.Forms.Timer { Interval = 120000 };
+        t.Tick += delegate { t.Stop(); Close(); };
+        Shown += delegate { t.Start(); try { System.Media.SystemSounds.Exclamation.Play(); } catch { } Activate(); };
+        FormClosed += delegate { t.Dispose(); };
+    }
+}
+
+// no seu PC, igual ao AnyDesk: Convidar -> código que aparece no TELAR da pessoa + nome -> Convidar.
+// O código entra o PC dela na sua rede do Tailscale; depois ela clica em Aceitar e fica valendo para sempre.
+class JanelaConvidar : JanelaSimples
+{
+    readonly TextBox tCodigo, tNome;
+    readonly Label lStatus;
+    readonly Button bConvidar;
+    volatile bool fechou;
+
+    public JanelaConvidar() : base("TELAR · Convidar", 600, 420)
+    {
+        Texto("Convidar", 22, 14, 400, 36, 17f, App.Texto, false);
+        Texto("Digite o código que aparece no TELAR do computador da pessoa", 22, 62, 560, 22, 10f, App.Texto, false);
+        tCodigo = new TextBox { Bounds = new Rectangle(22, 88, 556, 34), Font = new Font("Segoe UI", 15f), BackColor = App.Cartao, ForeColor = Cores.Laranja, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(tCodigo);
+        Texto("Nome (para achar fácil depois)", 22, 134, 400, 22, 10f, App.Texto, false);
+        tNome = new TextBox { Bounds = new Rectangle(22, 158, 556, 30), Font = new Font("Segoe UI", 11f), BackColor = App.Cartao, ForeColor = App.Texto, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(tNome);
+        Texto("Perfil", 22, 202, 200, 22, 10f, App.Texto, true);
+        var perfil = new ComboBox { Bounds = new Rectangle(22, 226, 556, 28), DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = App.Cartao, ForeColor = App.Texto };
+        perfil.Items.Add("Acesso integral"); perfil.SelectedIndex = 0; Controls.Add(perfil);
+        Texto("Tela inteira, áudio, teclado, mouse e programas de administrador. Depois que a pessoa aceitar uma vez, você entra sempre que quiser.", 22, 260, 556, 40, 9f, App.Apagado, false);
+        lStatus = Texto("", 22, 304, 556, 56, 9.5f, Cores.Laranja, false);
+        bConvidar = Botao("Convidar", 438, 368, 140, Cores.Laranja);
+        bConvidar.Click += delegate { if (entrou) { Util.AbrirAcesso(); Close(); } else Comecar(); };
+        AcceptButton = bConvidar;
+        FormClosed += delegate { fechou = true; };
+    }
+    volatile bool entrou;
+
+    void Status(string s, Color cor) { if (fechou) return; try { BeginInvoke((Action)(() => { lStatus.Text = s; lStatus.ForeColor = cor; })); } catch { } }
+
+    void Comecar()
+    {
+        string codigo = tCodigo.Text.Trim();
+        if (codigo.Contains("/")) codigo = JanelaTailscale.CodigoDoLink(codigo);
+        codigo = new string(codigo.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+        string nome = tNome.Text.Trim();
+        if (codigo.Length < 8) { Status("Digite o código que aparece no TELAR do computador da pessoa (letras e números).", Cores.Vermelho); return; }
+        if (Util.IpTailscale() == "")
+        {
+            Status("Primeiro ligue o acesso pela internet neste PC.", Cores.Laranja);
+            using (var j = new JanelaTailscale()) j.ShowDialog(this);
+            if (Util.IpTailscale() == "") { Status("Este PC ainda não está conectado pela internet. Tente de novo.", Cores.Vermelho); return; }
+        }
+        bConvidar.Enabled = false;
+        var antes = Util.IpsTailscale();
+        // o código é a entrada do PC dela na sua conta do Tailscale: abre no navegador, onde você já está logado
+        try { Process.Start("https://login.tailscale.com/a/" + codigo); } catch { }
+        Status("Abriu no navegador: clique em Connect (Conectar). Esperando o computador " + (nome != "" ? "de " + nome + " " : "") + "entrar...", Cores.Laranja);
+        new Thread(() =>
+        {
+            for (int i = 0; i < 100 && !fechou; i++)
+            {
+                Thread.Sleep(3000);
+                var novo = Util.IpsTailscale().FirstOrDefault(ip => !antes.Contains(ip));
+                if (novo == null) continue;
+                var cfg = Config.Carregar();
+                if (nome != "") cfg.Set("apelido." + novo, nome);
+                // já entra na lista de "Acessar outro PC" (aba Fora de casa)
+                string pcs = cfg.Get("tv.pcs");
+                if (!pcs.Contains(novo + "|")) cfg.Set("tv.pcs", (pcs == "" ? "" : pcs + ";") + novo + "|" + (nome != "" ? nome : Util.NomeTailscale(novo)).Replace("|", " ").Replace(";", " ") + "|0|1|0");
+                cfg.Salvar();
+                Status("Pronto! O computador " + (nome != "" ? "de " + nome + " " : "") + "entrou (" + novo + ").\nAgora: Acessar outro PC → Fora de casa → clique nele. Na primeira vez a pessoa clica em Aceitar lá.", Cores.Verde);
+                entrou = true;
+                try { BeginInvoke((Action)(() => { bConvidar.Text = "Acessar agora"; bConvidar.Enabled = true; })); } catch { }
+                return;
+            }
+            Status("O computador não entrou. Confira o código (ele aparece no TELAR da pessoa, no cartão Pela internet) e se você clicou em Connect no navegador.", Cores.Vermelho);
+            try { BeginInvoke((Action)(() => bConvidar.Enabled = true)); } catch { }
+        }) { IsBackground = true }.Start();
     }
 }
 
@@ -433,9 +618,11 @@ static class Util
 class JanelaTailscale : Form
 {
     readonly Label lStatus = new Label { Dock = DockStyle.Top, Height = 92, Padding = new Padding(16, 14, 16, 0), ForeColor = App.Texto };
-    readonly TextBox tLink = new TextBox { ReadOnly = true, Visible = false };
-    readonly Button bCopiar = new Button { Text = "Copiar link", Visible = false };
-    readonly Button bAbrir = new Button { Text = "Abrir o link aqui", Visible = false };
+    // o código deste PC, grande, igual ao número do AnyDesk (é o final do link de entrar do Tailscale)
+    readonly Label tLink = new Label { Visible = false, Font = new Font("Segoe UI", 26f), ForeColor = Cores.Laranja, TextAlign = ContentAlignment.MiddleCenter };
+    string url = "";
+    readonly Button bCopiar = new Button { Text = "Copiar código", Visible = false };
+    readonly Button bAbrir = new Button { Text = "Este PC é meu: entrar", Visible = false };
     readonly Button bFechar = new Button { Text = "Fechar" };
     Process login;
     volatile bool fechou;
@@ -449,12 +636,12 @@ class JanelaTailscale : Form
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(560, 230);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-        tLink.SetBounds(16, 104, 528, 28); tLink.BackColor = App.Cartao; tLink.ForeColor = App.Texto;
+        tLink.SetBounds(16, 96, 528, 60);
         foreach (var b in new[] { bCopiar, bAbrir, bFechar }) { b.FlatStyle = FlatStyle.Flat; b.BackColor = App.Cinza; b.ForeColor = App.Texto; b.Height = 34; }
-        bCopiar.SetBounds(16, 176, 150, 34); bAbrir.SetBounds(176, 176, 170, 34); bFechar.SetBounds(444, 176, 100, 34);
+        bCopiar.SetBounds(16, 176, 150, 34); bAbrir.SetBounds(176, 176, 190, 34); bFechar.SetBounds(444, 176, 100, 34);
         bCopiar.BackColor = App.Fora;
-        bCopiar.Click += delegate { try { Clipboard.SetText(tLink.Text); bCopiar.Text = "Copiado!"; } catch { } };
-        bAbrir.Click += delegate { try { Process.Start(tLink.Text); } catch { } };
+        bCopiar.Click += delegate { try { Clipboard.SetText(tLink.Text.Replace(" ", "")); bCopiar.Text = "Copiado!"; } catch { } };
+        bAbrir.Click += delegate { try { Process.Start(url); } catch { } };
         bFechar.Click += delegate { Close(); };
         Controls.AddRange(new Control[] { tLink, bCopiar, bAbrir, bFechar, lStatus });
         Shown += delegate { new Thread(Trabalhar) { IsBackground = true }.Start(); };
@@ -519,20 +706,31 @@ class JanelaTailscale : Form
 
     volatile string link = "";
 
-    void MostrarLink(string url)
+    void MostrarLink(string endereco)
     {
-        if (fechou || url == link) return;
-        link = url;
+        if (fechou || endereco == link) return;
+        link = endereco;
+        string codigo = CodigoDoLink(endereco);
         try
         {
             BeginInvoke((Action)(() =>
             {
-                lStatus.Text = "Abra este link e entre na conta do Tailscale de quem vai acessar este PC.\n" +
-                    "Se você é o amigo, copie o link e mande para quem vai acessar (WhatsApp): ele abre no PC dele e pronto.";
-                tLink.Text = url; tLink.Visible = bCopiar.Visible = bAbrir.Visible = true;
+                url = endereco;
+                lStatus.Text = "Código deste PC. Passe este código para quem vai acessar (WhatsApp ou telefone).\n" +
+                    "Ele clica em Convidar no TELAR dele e digita o código. Depois aparece aqui: clique em Aceitar.";
+                tLink.Text = Agrupar(codigo); tLink.Visible = bCopiar.Visible = bAbrir.Visible = true;
             }));
         }
         catch { }
+    }
+
+    // "https://login.tailscale.com/a/g9d39dae600062e02" -> "g9d39dae600062e02"
+    public static string CodigoDoLink(string endereco) { return endereco.Substring(endereco.LastIndexOf('/') + 1).Trim(); }
+    static string Agrupar(string c)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < c.Length; i++) { if (i > 0 && i % 4 == 0) sb.Append(' '); sb.Append(c[i]); }
+        return sb.ToString();
     }
 
     void Pronto(string ip)
@@ -542,7 +740,7 @@ class JanelaTailscale : Form
         {
             BeginInvoke((Action)(() =>
             {
-                lStatus.Text = "Pronto: este PC está no Tailscale (" + ip + ").\nAgora ele aparece no TELAR dos outros PCs da mesma conta, em qualquer cidade. Pode fechar.";
+                lStatus.Text = "Pronto: este PC está conectado pela internet (" + ip + ").\nQuando a pessoa pedir para controlar este PC pela primeira vez, aparece aqui: clique em Aceitar. Pode fechar.";
                 lStatus.ForeColor = App.Ok; tLink.Visible = bCopiar.Visible = bAbrir.Visible = false;
             }));
         }
@@ -935,7 +1133,13 @@ static class Motor
 
     // confirma sozinho, sem código, os PCs da TV que pediram para conectar da rede de casa ou do seu Tailscale.
     // Pedidos vindos da internet aberta são ignorados. null = nenhum pedido; "" = conectou um; outro texto = aviso
-    public static string ConfirmarPedidos()
+    static readonly HashSet<string> recusados = new HashSet<string>();
+    static readonly HashSet<string> tentados = new HashSet<string>();
+
+    // pedidos de outra cidade (Tailscale): na primeira vez a pessoa daqui escolhe Aceitar ou Recusar;
+    // aceitou uma vez, aquele PC entra sempre sem perguntar de novo (igual ao PC da TV de casa)
+    public static string ConfirmarPedidos() { return ConfirmarPedidos(null); }
+    public static string ConfirmarPedidos(Func<string, string, bool> perguntar)
     {
         try
         {
@@ -945,14 +1149,50 @@ static class Motor
             string pin = CodigoDaRedeDaqui();
             if (pin == "") return null;
             bool algum = false;
-            foreach (System.Text.RegularExpressions.Match m in pedidos)
+            // o mais novo primeiro, e cada pedido uma vez só: um pedido velho (de quem já desistiu) fica parado
+            // no motor e a resposta a ele demora até estourar o tempo; sem isso ele travava os pedidos novos
+            var vistos = new HashSet<string>();
+            foreach (var m in pedidos.Cast<System.Text.RegularExpressions.Match>().Reverse())
             {
                 var id = System.Text.RegularExpressions.Regex.Match(m.Value, "\"id\"\\s*:\\s*\"([^\"]+)\"");
                 var end = System.Text.RegularExpressions.Regex.Match(m.Value, "\"address\"\\s*:\\s*\"([^\"]*)\"");
                 if (!id.Success || !end.Success || !Util.Confiavel(end.Groups[1].Value)) continue;
+                if (tentados.Contains(id.Groups[1].Value)) continue;
+                // de cada aparelho só o pedido mais novo; os mais velhos ficam quietos (responder a eles trava o motor)
+                if (!vistos.Add(end.Groups[1].Value)) { tentados.Add(id.Groups[1].Value); continue; }
                 string ip = end.Groups[1].Value.Replace("::ffff:", "");
-                string txt = Api("POST", "{\"pairing_id\":\"" + id.Groups[1].Value + "\",\"pin\":\"" + pin + "\",\"name\":\"PC da TV (" + ip + ")\"}");
-                if (txt.Replace(" ", "").Contains("\"status\":true")) algum = true;
+                string nome = "PC da TV (" + ip + ")";
+                if (Util.Tailscale(ip))
+                {
+                    App.Anotar("pedido de fora " + ip + " id " + id.Groups[1].Value.Substring(0, 6));
+                    if (recusados.Contains(id.Groups[1].Value)) continue;
+                    var cfg = Config.Carregar();
+                    string quem = Util.NomeTailscale(ip);
+                    if (cfg.Get("aceito." + ip) != "1")
+                    {
+                        if (perguntar == null || !perguntar(ip, quem))
+                        {
+                            // recusou: não responde (o pedido morre sozinho do outro lado e não é perguntado de novo)
+                            recusados.Add(id.Groups[1].Value); tentados.Add(id.Groups[1].Value);
+                            continue;
+                        }
+                        cfg = Config.Carregar(); cfg.Set("aceito." + ip, "1"); cfg.Salvar();
+                    }
+                    nome = (quem != "" ? quem : "PC de fora") + " (" + ip + ")";
+                }
+                tentados.Add(id.Groups[1].Value);
+                try
+                {
+                    string txt = Api("POST", "{\"pairing_id\":\"" + id.Groups[1].Value + "\",\"pin\":\"" + pin + "\",\"name\":\"" + nome.Replace("\"", "") + "\"}");
+                    if (txt.Replace(" ", "").Contains("\"status\":true")) algum = true;
+                    if (Util.Tailscale(ip)) App.Anotar("  confirmado " + nome + ": " + txt.Trim());
+                }
+                catch (WebException e)
+                {
+                    App.Anotar("  confirmar " + ip + " falhou: " + e.Message);
+                    var hr = e.Response as HttpWebResponse;
+                    if (hr != null && hr.StatusCode == HttpStatusCode.Unauthorized) throw;
+                }
             }
             return algum ? "" : null;
         }
@@ -1105,6 +1345,7 @@ class TelaForte : Casca
     bool motorOk, vigiando, reparando, saindo, podeMostrar, atualizando;
     List<string[]> aparelhos = new List<string[]>();
     Dictionary<string, bool> aparelhoLigado = new Dictionary<string, bool>();
+    List<string[]> pcsFora = new List<string[]>(); // ip, nome, "1" = online
     string ipTs = "", ipCasa = "";
     bool driverControle;
     readonly NotifyIcon bandeja;
@@ -1116,13 +1357,19 @@ class TelaForte : Casca
         Instalacao.IniciarComWindows();
         Heroi("Este dispositivo", Environment.MachineName);
         BotaoHeroi("", "No PC da TV, abra o TELAR e clique neste PC. Conecta sozinho, sem código.").Click += delegate { Ajuda(); };
+        // igual ao AnyDesk: Convidar o PC de alguém de outra cidade pelo código que aparece no TELAR de lá
+        var bConvidar = new Button { Text = "➦ Convidar", AutoSize = true, FlatStyle = FlatStyle.Flat, ForeColor = Cores.Laranja, BackColor = Cores.Fundo, Font = new Font("Segoe UI", 10f), Cursor = Cursors.Hand, Margin = new Padding(8, 0, 2, 0), Height = 30 };
+        bConvidar.FlatAppearance.BorderColor = Cores.Laranja;
+        bConvidar.Click += delegate { Convidar(); };
+        botoesHeroi.Controls.Add(bConvidar);
+        Heroi("Este dispositivo", Environment.MachineName);
         MarcadorEndereco("Este é o PC Forte. Para jogar, abra o TELAR no PC da TV e clique neste PC.");
         tEndereco.ReadOnly = true; bConectar.Enabled = false;
         Aviso("Pronto. No PC da TV, abra o TELAR e clique neste PC: conecta sozinho, sem código.", Cores.Laranja);
 
         AbaMudou += delegate { Redesenhar(); };
         AbrirMenu += delegate { MostrarMenu(); };
-        DefinirAbas("Status", "Aparelhos conectados");
+        DefinirAbas("Status", "Rede de casa", "Fora de casa");
 
         // perto do relógio: o TELAR continua confirmando o PC da TV mesmo com a janela fechada
         bandeja = new NotifyIcon { Text = "TELAR · PC Forte ligado", Icon = Icon ?? SystemIcons.Application, Visible = true };
@@ -1214,6 +1461,7 @@ class TelaForte : Casca
     void MostrarMenu()
     {
         var m = new ContextMenuStrip();
+        m.Items.Add("Convidar o PC de outra cidade (código)...", null, delegate { Convidar(); });
         m.Items.Add("Acessar outro PC (de outra casa ou da rede)", null, delegate { Util.AbrirAcesso(); });
         m.Items.Add("Acesso pela internet (Tailscale)", null, delegate { LigarTailscale(); });
         m.Items.Add("Encerrar a transmissão agora", null, delegate { Encerrar(); });
@@ -1239,6 +1487,31 @@ class TelaForte : Casca
     {
         MostrarJanela();
         using (var j = new JanelaTailscale()) j.ShowDialog(this);
+        Atualizar();
+    }
+
+    // chamado fora da janela (vigia): mostra o pedido de acesso igual ao AnyDesk e espera a resposta
+    bool PerguntarAcesso(string ip, string quem)
+    {
+        bool sim = false;
+        App.Anotar("  perguntando: " + (quem != "" ? quem : ip));
+        try
+        {
+            Invoke((Action)(() =>
+            {
+                MostrarJanela();
+                using (var j = new JanelaPedido(quem != "" ? quem : ip)) { j.ShowDialog(this); sim = j.Aceitou; }
+            }));
+        }
+        catch (Exception e) { App.Anotar("  erro ao perguntar: " + e.Message); }
+        App.Anotar("  resposta: " + (sim ? "aceitou" : "recusou"));
+        return sim;
+    }
+
+    void Convidar()
+    {
+        MostrarJanela();
+        using (var j = new JanelaConvidar()) j.ShowDialog(this);
         Atualizar();
     }
 
@@ -1278,11 +1551,23 @@ class TelaForte : Casca
             {
                 var lista = motorOk ? Motor.ListarAparelhos() : new List<string[]>();
                 string ts = Util.IpTailscale(), casa = Util.IpLocal();
+                // PCs de fora de casa (Tailscale) com o TELAR: Online se o motor de lá responde
+                var fora = new List<string[]>();
+                if (ts != "")
+                {
+                    var apelidos = Config.Carregar();
+                    foreach (var ipf in Util.IpsTailscale().Where(x => x != ts))
+                    {
+                        string ap = apelidos.Get("apelido." + ipf), host = Util.NomeTailscale(ipf);
+                        bool on = Util.InfoMotor(ipf, 2000) != null;
+                        fora.Add(new[] { ipf, ap != "" ? ap + " (" + host + ")" : host, on ? "1" : "0" });
+                    }
+                }
                 bool controle = Util.Rodar("sc", "query ViGEmBus", 5000).Contains("ViGEmBus");
                 var ligados = new Dictionary<string, bool>();
                 foreach (var a in lista) { string ip = IpDoNome(a[0]); if (ip != "") ligados[a[1]] = Util.Ligado(ip); }
                 if (IsDisposed || !IsHandleCreated) return;
-                BeginInvoke((Action)(() => { aparelhos = lista; aparelhoLigado = ligados; ipTs = ts; ipCasa = casa; driverControle = controle; atualizando = false; Redesenhar(); }));
+                BeginInvoke((Action)(() => { aparelhos = lista; aparelhoLigado = ligados; pcsFora = fora; ipTs = ts; ipCasa = casa; driverControle = controle; atualizando = false; Redesenhar(); }));
             }
             catch (Exception e) { atualizando = false; App.AnotarErro(e); }
         });
@@ -1320,9 +1605,33 @@ class TelaForte : Casca
             NovoCartao("Reparar motor", reparando ? "Reparando..." : "Só se der problema", "Pede administrador", Color.FromArgb(78, 78, 78), Cartao.Desenho.Engrenagem)
                 .Click += delegate { Preparar(); };
         }
+        else if (abaAtual == 2)
+        {
+            // fora de casa: os PCs dos amigos que você acessa (clique = entra) e quem acessa este PC de fora
+            foreach (var f in pcsFora)
+            {
+                var pf = f; bool on = pf[2] == "1";
+                var c = NovoCartao(pf[1], on ? "Online · clique para acessar" : "Offline (desligado ou sem internet)", "Acesso integral · outra cidade", Cores.DoNome(pf[0]), Cartao.Desenho.Pc);
+                c.Selo = on ? "Online" : "Offline"; c.CorSelo = on ? Cores.Verde : Color.FromArgb(150, 150, 150);
+                c.Click += delegate { Util.AbrirAcesso(pf[0]); };
+            }
+            DesenharAparelhos(aparelhos.Where(a => Util.Tailscale(IpDoNome(a[0]))).ToList());
+            NovoCartao("Convidar", "+ PC de fora", "Pelo código do TELAR de lá", Color.FromArgb(78, 78, 78), Cartao.Desenho.Rede).Click += delegate { Convidar(); };
+            if (ipTs == "") TextoVazio("Ligue o acesso pela internet neste PC: cartão \"Pela internet\" na aba Status.");
+        }
         else
         {
-            foreach (var a in aparelhos)
+            var casa = aparelhos.Where(a => !Util.Tailscale(IpDoNome(a[0]))).ToList();
+            DesenharAparelhos(casa);
+            if (casa.Count == 0) TextoVazio("Nenhum PC da TV conectado ainda. No PC da TV, abra o TELAR e clique neste PC: conecta sozinho, sem código.");
+        }
+        cartoes.ResumeLayout();
+    }
+
+    void DesenharAparelhos(List<string[]> quais)
+    {
+        {
+            foreach (var a in quais)
             {
                 var ap = a;
                 bool sabe = aparelhoLigado.ContainsKey(ap[1]), ligado = sabe && aparelhoLigado[ap[1]];
@@ -1339,9 +1648,7 @@ class TelaForte : Casca
                 c.ContextMenuStrip = menu;
                 c.Click += delegate { menu.Show(Cursor.Position); };
             }
-            if (aparelhos.Count == 0) TextoVazio("Nenhum PC da TV conectado ainda. No PC da TV, abra o TELAR e clique neste PC: conecta sozinho, sem código.");
         }
-        cartoes.ResumeLayout();
     }
 
     void Log(string m) { Aviso(m.Trim(), Cores.Laranja); Application.DoEvents(); }
@@ -1364,7 +1671,7 @@ class TelaForte : Casca
         ThreadPool.QueueUserWorkItem(_ =>
         {
             string res = null;
-            try { res = Motor.ConfirmarPedidos(); } catch (Exception e) { App.AnotarErro(e); }
+            try { res = Motor.ConfirmarPedidos(PerguntarAcesso); } catch (Exception e) { App.AnotarErro(e); }
             if (IsDisposed || !IsHandleCreated) { vigiando = false; return; }
             try
             {
@@ -1372,7 +1679,7 @@ class TelaForte : Casca
                 {
                     vigiando = false;
                     if (res == null) return; // ninguém pediu
-                    if (res == "") { Aviso("PC da TV conectado às " + DateTime.Now.ToString("HH:mm") + ". Ele já pode jogar.", Cores.Verde); Atualizar(); }
+                    if (res == "") { Aviso("Aparelho conectado às " + DateTime.Now.ToString("HH:mm") + ". Ele já pode entrar quando quiser.", Cores.Verde); Atualizar(); }
                     else Aviso(res, Cores.Vermelho);
                 }));
             }

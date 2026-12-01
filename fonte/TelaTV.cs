@@ -71,7 +71,24 @@ class TelaTV : Casca
         AbrirMenu += delegate { MostrarMenu(); };
         DefinirAbas("Em casa", "Sessões Recentes", "Favoritos", "Fora de casa (outra cidade)");
         // aberto pelo PC Forte em "Acessar outro PC": começa nos PCs de fora de casa
-        if (Environment.GetCommandLineArgs().Contains("--acessar")) Shown += delegate { EscolherAba(3); };
+        var argsTv = Environment.GetCommandLineArgs().ToList();
+        if (argsTv.Contains("--acessar")) Shown += delegate { EscolherAba(3); };
+        int iIp = argsTv.IndexOf("--ip");
+        if (iIp >= 0 && iIp + 1 < argsTv.Count && Util.Confiavel(argsTv[iIp + 1]))
+        {
+            string ipDireto = argsTv[iIp + 1];
+            Shown += delegate
+            {
+                var pc = lista.FirstOrDefault(p => p.Ip == ipDireto);
+                if (pc == null)
+                {
+                    string ap = Config.Carregar().Get("apelido." + ipDireto), host = Util.NomeTailscale(ipDireto);
+                    pc = new PcInfo { Ip = ipDireto, Nome = ap != "" ? ap + " (" + host + ")" : (host != "" ? host : ipDireto) };
+                    lista.Add(pc); Salvar();
+                }
+                AbrirPC(pc, "Desktop", false);
+            };
+        }
 
         relogio.Tick += delegate
         {
@@ -127,7 +144,12 @@ class TelaTV : Casca
         var m = new ContextMenuStrip();
         m.Items.Add("Configurações", null, delegate { MostrarConfig(); });
         m.Items.Add("Adicionar PC pelo endereço...", null, delegate { AdicionarManual(); });
-        m.Items.Add("PCs de outra cidade (Tailscale)...", null, delegate { LigarTailscale(); });
+        m.Items.Add("Convidar o PC de outra cidade (código)...", null, delegate
+        {
+            using (var j = new JanelaConvidar()) j.ShowDialog(this);
+            ultimaCompleta = DateTime.MinValue; Procurar(true); EscolherAba(3);
+        });
+        m.Items.Add("Ligar o acesso pela internet neste PC (Tailscale)...", null, delegate { LigarTailscale(); });
         m.Items.Add("Procurar PCs agora", null, delegate { Procurar(); });
         m.Items.Add("Como usar", null, delegate { Ajuda(); });
         m.Show(bMenu, new Point(bMenu.Width - m.Width, bMenu.Height));
@@ -237,12 +259,14 @@ class TelaTV : Casca
                 {
                     procurando = false;
                     foreach (var pc in lista) if (!pc.Ocupado) { pc.Online = false; pc.Ligado = ligados.Contains(pc.Ip); }
+                    var apelidos = Config.Carregar(); // o nome dado em Convidar (ex.: "Marcos - loja") vale mais que o do Windows
                     foreach (var a in achados)
                     {
                         var x = a.Split('|');
                         var pc = lista.FirstOrDefault(p => p.Ip == x[0]);
                         if (pc == null) { pc = new PcInfo { Ip = x[0] }; lista.Add(pc); }
-                        pc.Nome = x[1]; pc.Online = true; pc.Ligado = true;
+                        string apelido = apelidos.Get("apelido." + x[0]);
+                        pc.Nome = apelido != "" ? apelido + " (" + x[1] + ")" : x[1]; pc.Online = true; pc.Ligado = true;
                     }
                     Salvar();
                     Redesenhar();
@@ -277,9 +301,11 @@ class TelaTV : Casca
         if (aberto != null) { TrazerParaFrente(aberto); Aviso("A transmissão já está aberta.   Ctrl+Alt+Shift+Q fecha.", Cores.Laranja); return; }
         if (!Util.Confiavel(pc.Ip)) { Aviso("O TELAR conecta a PCs da sua rede de casa ou do seu Tailscale (endereço 100.x).", Cores.Vermelho); return; }
         pc.Ocupado = true; Redesenhar();
-        Aviso("Conectando a " + pc.Nome + "...", Cores.Laranja);
+        Aviso(Util.Tailscale(pc.Ip) && !pc.Pareado ? "Conectando a " + pc.Nome + "... na primeira vez a pessoa precisa clicar em Aceitar no computador dela (até 2 minutos)." : "Conectando a " + pc.Nome + "...", Cores.Laranja);
         ThreadPool.QueueUserWorkItem(_ =>
         {
+            // de outra cidade: acha o caminho mais curto pela internet antes (ligação direta ou servidor intermediário)
+            if (Util.Tailscale(pc.Ip)) Util.CaminhoTailscale(pc.Ip);
             int c = conectarDeNovo ? -1 : Listar(pc.Ip);
             if (c != 0) c = ConectarSozinho(pc.Ip) ? 0 : c;
             bool ligado = c != 0 && Util.Ligado(pc.Ip);
@@ -308,13 +334,15 @@ class TelaTV : Casca
         for (int i = 0; i < 3 && (info == null || info[1] == ""); i++) { info = Util.InfoMotor(ip, 4000); if (info == null) Thread.Sleep(1000); }
         if (info == null || info[1] == "") return false;
         string pin = Util.CodigoDaRede(info[1]);
-        for (int tentativa = 0; tentativa < 2; tentativa++)
+        // de outra cidade, na primeira vez, a pessoa de lá clica em Aceitar: espera até 2 minutos
+        bool fora = Util.Tailscale(ip);
+        for (int tentativa = 0; tentativa < (fora ? 1 : 2); tentativa++)
         {
             Process p = null;
             try
             {
                 p = Receptor.Abrir("pair \"" + ip + "\" --pin " + pin, true);
-                var fim = DateTime.Now.AddSeconds(12);
+                var fim = DateTime.Now.AddSeconds(fora ? 125 : 12);
                 Thread.Sleep(2500);
                 while (DateTime.Now < fim)
                 {
@@ -464,6 +492,8 @@ class TelaTV : Casca
         if (p.Fora && p.Fps > 60) { p.Fps = 60; p.Aviso = "modo trabalho: 60 FPS"; }
         if (so60 && fps == "auto") p.Aviso = "PC da TV simples: 60 FPS para não travar";
         int auto = BitrateAuto(p.Altura, p.Fps, p.Fora);
+        // sem ligação direta, o Tailscale passa por um servidor intermediário, que aguenta menos: taxa menor para não travar
+        if (p.Fora && Util.TailscaleIntermediario(ip)) { auto = Math.Min(auto, 8000); p.Aviso = "internet sem ligação direta: taxa menor para não travar"; }
         // Wi-Fi não aguenta a taxa do cabo sem perder pacotes (é isso que trava a imagem): até 50 Mbps
         if (wifi && !p.Fora) auto = Math.Min(auto, 50000);
         string br = G("bitrate", "auto");
