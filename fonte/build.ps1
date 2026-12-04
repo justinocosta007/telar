@@ -42,7 +42,7 @@ $w.Write($png); $w.Flush()
 [System.IO.File]::WriteAllBytes("$src\TELAR.ico", $ico.ToArray())
 
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$root\TELAR.exe" "/win32icon:$src\TELAR.ico" `
+& $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$root\TELAR.exe" "/win32icon:$src\TELAR.ico" "/resource:$root\motores\tela\MttVDD.dll,tela.MttVDD.dll" "/resource:$root\motores\tela\MttVDD.inf,tela.MttVDD.inf" "/resource:$root\motores\tela\MttVDD.cat,tela.MttVDD.cat" `
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.ServiceProcess.dll `
   /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs"
 if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar" }
@@ -66,7 +66,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $payload, 'Optimal', $false)
 
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 /main:Setup "/out:$root\TELAR-Setup.exe" "/win32icon:$src\TELAR.ico" "/win32manifest:$src\setup.manifest" `
-  "/resource:$payload,payload.zip" `
+  "/resource:$payload,payload.zip" "/resource:$root\motores\tela\MttVDD.dll,tela.MttVDD.dll" "/resource:$root\motores\tela\MttVDD.inf,tela.MttVDD.inf" "/resource:$root\motores\tela\MttVDD.cat,tela.MttVDD.cat" `
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.ServiceProcess.dll `
   /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs" "$src\Setup.cs"
 if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o instalador" }

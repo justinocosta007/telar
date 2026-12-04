@@ -23,7 +23,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 12;
+    public const int Versao = 13;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -56,6 +56,8 @@ static class App
 
         if (args.Length >= 1 && args[0] == "--instalar-forte") return Motor.InstalarForte();
         if (args.Length >= 1 && args[0] == "--desinstalar") return Instalacao.Desinstalar();
+        if (args.Length >= 1 && args[0] == "--instalar-tela") return MonitorVirtual.InstalarComoAdmin();
+        if (args.Length >= 1 && args[0] == "--telas") { File.WriteAllText(Path.Combine(Path.GetTempPath(), "telar-telas.txt"), MonitorVirtual.Descrever()); return 0; }
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -203,6 +205,7 @@ static class Instalacao
         Thread.Sleep(1500);
         Util.RodarCodigo("sc", "delete " + App.Servico, 20000);
         Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
+        MonitorVirtual.Remover();
         foreach (var nome in new[] { "sunshine", "telar-cliente" })
             foreach (var p in Process.GetProcessesByName(nome)) try { p.Kill(); } catch { }
         try { Directory.Delete(Path.Combine(App.ProgramFiles, "TELAR"), true); } catch { }
@@ -933,6 +936,9 @@ static class Motor
             }
             else if (temDriver) resumo.Add("Driver de controle já instalado");
 
+            // monitor virtual: com o monitor desligado no botão a TV continua recebendo imagem
+            resumo.Add(MonitorVirtual.InstalarAdmin());
+
             Util.RodarCodigo("powercfg", "/change standby-timeout-ac 0", 10000);
             Util.RodarCodigo("powershell", "-NoProfile -Command \"Get-NetConnectionProfile | Where-Object NetworkCategory -ne 'DomainAuthenticated' | Set-NetConnectionProfile -NetworkCategory Private\"", 30000);
             resumo.Add("PC Forte não entra mais em suspensão na tomada");
@@ -982,7 +988,7 @@ static class Motor
         if (gpus.Contains("NVIDIA")) { A("encoder", "nvenc"); A("nvenc_preset", "2"); A("nvenc_twopass", "quarter_res"); }
         else if (gpus.Contains("Radeon") || gpus.Contains("AMD"))
         {
-            A("encoder", "amdvce"); A("amd_usage", "ultralowlatency"); A("amd_rc", "cbr"); A("amd_quality", "balanced"); A("amd_vbaq", "enabled");
+            A("encoder", "amdvce"); A("amd_usage", "lowlatency_high_quality"); A("amd_rc", "cbr"); A("amd_quality", "quality"); A("amd_vbaq", "enabled");
             // segura o tamanho de cada quadro: troca brusca de cena não vira um quadro gigante sem proteção contra perda (engasgo no Wi-Fi)
             A("amd_enforce_hrd", "enabled");
         }
@@ -1398,6 +1404,9 @@ class TelaForte : Casca
             inicio.Stop(); inicio.Dispose();
             Atualizar(); vigia.Start(); relogioStatus.Start();
             AjustarMotorSozinho();
+            // monitor desligado no botão: liga o monitor virtual para a TV continuar recebendo imagem
+            MonitorVirtual.Vigiar();
+            new Thread(() => { try { MonitorVirtual.InstalarSeFaltar(cfg); } catch (Exception e) { App.AnotarErro(e); } }) { IsBackground = true }.Start();
             // instalado pelo TELAR-Acesso-Remoto.exe: já liga o Tailscale e mostra o link para mandar a quem vai acessar
             if (cfg.Get("forte.ligarTailscale") == "1")
             {
@@ -1686,4 +1695,262 @@ class TelaForte : Casca
             catch { vigiando = false; }
         });
     }
+}
+
+
+// ---------------- monitor virtual: a TV continua recebendo imagem com o monitor do PC desligado ----------------
+// Quando o monitor é desligado no botão, o Windows fica sem nenhuma tela e o motor não tem o que transmitir.
+// O TELAR traz dentro dele o Virtual Display Driver (código aberto, assinado pela SignPath Foundation) e:
+//  - instala uma vez como administrador (--instalar-tela);
+//  - liga o monitor virtual só quando não sobra nenhuma tela ligada, e desliga quando o monitor de verdade volta.
+static class MonitorVirtual
+{
+    public static string Dir { get { return Path.Combine(App.ProgramFiles, "TELAR", "tela"); } }
+    const string HwId = @"Root\MttVDD";
+
+    public static bool Instalada()
+    {
+        try
+        {
+            using (var q = new ManagementObjectSearcher("SELECT HardwareID FROM Win32_PnPEntity WHERE PNPClass='Display'"))
+                foreach (ManagementObject o in q.Get())
+                {
+                    var ids = o["HardwareID"] as string[];
+                    if (ids != null && ids.Any(i => i.Equals(HwId, StringComparison.OrdinalIgnoreCase))) return true;
+                }
+        }
+        catch { }
+        return false;
+    }
+
+    static string Xml()
+    {
+        // 1440p primeiro: é a resolução que o Windows escolhe para o monitor virtual
+        return "<?xml version='1.0' encoding='utf-8'?>\r\n<vdd_settings>\r\n" +
+            "  <monitors><count>1</count></monitors>\r\n  <gpu><friendlyname>default</friendlyname></gpu>\r\n" +
+            "  <global><g_refresh_rate>60</g_refresh_rate><g_refresh_rate>120</g_refresh_rate></global>\r\n" +
+            "  <resolutions>\r\n" +
+            "    <resolution><width>2560</width><height>1440</height><refresh_rate>120</refresh_rate></resolution>\r\n" +
+            "    <resolution><width>1920</width><height>1080</height><refresh_rate>120</refresh_rate></resolution>\r\n" +
+            "    <resolution><width>3840</width><height>2160</height><refresh_rate>60</refresh_rate></resolution>\r\n" +
+            "  </resolutions>\r\n" +
+            "  <logging><SendLogsThroughPipe>false</SendLogsThroughPipe><logging>false</logging><debuglogging>false</debuglogging></logging>\r\n" +
+            "  <colour><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><ColourFormat>RGB</ColourFormat></colour>\r\n" +
+            "  <cursor><HardwareCursor>true</HardwareCursor><CursorMaxX>128</CursorMaxX><CursorMaxY>128</CursorMaxY><AlphaCursorSupport>true</AlphaCursorSupport><XorCursorSupportLevel>2</XorCursorSupportLevel></cursor>\r\n" +
+            "  <edid><CustomEdid>false</CustomEdid><CustomDisplayId>false</CustomDisplayId><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride></edid>\r\n" +
+            "  <iddcx><D3D12SwapChain>true</D3D12SwapChain><VirtualI2c>false</VirtualI2c><StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount></iddcx>\r\n" +
+            "</vdd_settings>\r\n";
+    }
+
+    // como administrador: copia o driver (que vem dentro do TELAR.exe), cria o aparelho e instala
+    public static string InstalarAdmin()
+    {
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            var asm = System.Reflection.Assembly.GetExecutingAssembly();
+            foreach (var n in new[] { "MttVDD.dll", "MttVDD.inf", "MttVDD.cat" })
+                using (var s = asm.GetManifestResourceStream("tela." + n))
+                {
+                    if (s == null) return "Monitor virtual: arquivos não encontrados nesta versão";
+                    using (var o = File.Create(Path.Combine(Dir, n))) s.CopyTo(o);
+                }
+            File.WriteAllText(Path.Combine(Dir, "vdd_settings.xml"), Xml(), new UTF8Encoding(false));
+            using (var k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver"))
+                k.SetValue("VDDPATH", Dir);
+            if (Instalada()) return "Monitor virtual já instalado";
+
+            var cls = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+            IntPtr set = SetupDiCreateDeviceInfoList(ref cls, IntPtr.Zero);
+            if (set == new IntPtr(-1)) return "Monitor virtual: falhou (lista " + Marshal.GetLastWin32Error() + ")";
+            try
+            {
+                var d = new SP_DEVINFO_DATA(); d.cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+                if (!SetupDiCreateDeviceInfo(set, "Display", ref cls, null, IntPtr.Zero, 1, ref d)) return "Monitor virtual: falhou (criar " + Marshal.GetLastWin32Error() + ")";
+                var hw = Encoding.Unicode.GetBytes(HwId + "\0\0");
+                if (!SetupDiSetDeviceRegistryProperty(set, ref d, 1, hw, hw.Length)) return "Monitor virtual: falhou (id " + Marshal.GetLastWin32Error() + ")";
+                if (!SetupDiCallClassInstaller(0x19, set, ref d)) return "Monitor virtual: falhou (registrar " + Marshal.GetLastWin32Error() + ")";
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            bool reiniciar;
+            if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, HwId, Path.Combine(Dir, "MttVDD.inf"), 1, out reiniciar))
+                return "Monitor virtual: o driver não instalou (" + Marshal.GetLastWin32Error() + ")";
+            return "Monitor virtual instalado (a TV recebe imagem com o monitor desligado)";
+        }
+        catch (Exception e) { return "Monitor virtual: " + e.Message; }
+    }
+
+    public static int InstalarComoAdmin()
+    {
+        string r = InstalarAdmin();
+        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "telar-tela.txt"), r); } catch { }
+        // o monitor virtual acabou de aparecer ligado: se o monitor de verdade está ligado, tira o virtual da área de trabalho
+        try { Ajustar(); } catch { }
+        return r.Contains("instalado") ? 0 : 1;
+    }
+
+    // PC Forte que veio de versão antiga: pede o "Sim" do Windows uma vez (se recusar, tenta de novo no outro dia)
+    public static void InstalarSeFaltar(Config cfg)
+    {
+        if (Instalada()) return;
+        DateTime ult;
+        if (DateTime.TryParse(cfg.Get("tela.tentou"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out ult) && (DateTime.Now - ult).TotalHours < 24) return;
+        cfg.Set("tela.tentou", DateTime.Now.ToString("s")); cfg.Salvar();
+        try
+        {
+            using (var p = Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--instalar-tela") { UseShellExecute = true, Verb = "runas" }))
+                p.WaitForExit(5 * 60 * 1000);
+            App.Anotar("monitor virtual: " + (Instalada() ? "instalado" : "não instalou"));
+        }
+        catch { App.Anotar("monitor virtual: o Windows não deu permissão"); }
+    }
+
+    public static void Remover()
+    {
+        try
+        {
+            using (var q = new ManagementObjectSearcher("SELECT DeviceID, HardwareID FROM Win32_PnPEntity WHERE PNPClass='Display'"))
+                foreach (ManagementObject o in q.Get())
+                {
+                    var ids = o["HardwareID"] as string[];
+                    if (ids != null && ids.Any(i => i.Equals(HwId, StringComparison.OrdinalIgnoreCase)))
+                        Util.RodarCodigo("pnputil", "/remove-device \"" + o["DeviceID"] + "\"", 30000);
+                }
+        }
+        catch { }
+    }
+
+    // vigia (no PC Forte, a cada 3 s): monitor de verdade sumiu -> liga o virtual; voltou -> desliga o virtual
+    public static void Vigiar()
+    {
+        new Thread(() =>
+        {
+            while (true)
+            {
+                try { Ajustar(); } catch (Exception e) { App.AnotarErro(e); Thread.Sleep(60000); }
+                Thread.Sleep(3000);
+            }
+        }) { IsBackground = true, Name = "TELAR-tela" }.Start();
+    }
+
+    static bool? ultimoVirtual;
+
+    public static void Ajustar()
+    {
+        uint np, nm;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out np, out nm) != 0) return;
+        var paths = new PATH[np]; var modes = new MODE[nm];
+        if (QueryDisplayConfig(QDC_ALL_PATHS, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return;
+        bool fisicaAtiva = false, fisicaLigada = false, virtualAtivo = false; int virtualLivre = -1;
+        for (int i = 0; i < np; i++)
+        {
+            bool ativo = (paths[i].flags & 1) != 0, virt = Virtual(paths[i]);
+            if (virt) { if (ativo) virtualAtivo = true; else if (paths[i].targetAvailable != 0 && virtualLivre < 0) virtualLivre = i; }
+            else { if (ativo) fisicaAtiva = true; if (paths[i].targetAvailable != 0) fisicaLigada = true; }
+        }
+        if (virtualAtivo && fisicaAtiva)
+        {
+            // monitor de verdade ligado: tira o virtual (as janelas não vão parar numa tela invisível)
+            var ficam = new List<PATH>();
+            for (int i = 0; i < np; i++) if ((paths[i].flags & 1) != 0 && !Virtual(paths[i])) ficam.Add(paths[i]);
+            int r = SetDisplayConfig((uint)ficam.Count, ficam.ToArray(), nm, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            Mudou(false, r);
+        }
+        else if (!fisicaAtiva && !virtualAtivo && virtualLivre >= 0)
+        {
+            // nenhuma tela ligada (monitor desligado no botão): liga o monitor virtual para a TV continuar recebendo imagem
+            var p = paths[virtualLivre];
+            p.flags = 1; p.sourceModeIdx = 0xFFFFFFFF; p.targetModeIdx = 0xFFFFFFFF;
+            int r = SetDisplayConfig(1, new[] { p }, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            if (r != 0) r = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            Mudou(true, r);
+        }
+        else ultimoVirtual = virtualAtivo;
+    }
+
+    static void Mudou(bool virt, int r)
+    {
+        if (ultimoVirtual == virt && r != 0) return; // não enche o registro repetindo a mesma falha
+        ultimoVirtual = virt;
+        App.Anotar((virt ? "monitor desligado: liguei o monitor virtual" : "monitor ligado: desliguei o monitor virtual") + (r == 0 ? "" : " (falhou: " + r + ")"));
+    }
+
+    static readonly Dictionary<string, bool> cache = new Dictionary<string, bool>();
+    static bool Virtual(PATH p)
+    {
+        string chave = p.targetAdapterLow + ":" + p.targetAdapterHigh + ":" + p.targetId;
+        bool v;
+        if (cache.TryGetValue(chave, out v)) return v;
+        var n = new TARGET_NAME();
+        n.type = 2; n.size = Marshal.SizeOf(typeof(TARGET_NAME)); n.adapterLow = p.targetAdapterLow; n.adapterHigh = p.targetAdapterHigh; n.id = p.targetId;
+        if (DisplayConfigGetDeviceInfo(ref n) != 0) return false;
+        var a = new ADAPTER_NAME();
+        a.type = 4; a.size = Marshal.SizeOf(typeof(ADAPTER_NAME)); a.adapterLow = p.targetAdapterLow; a.adapterHigh = p.targetAdapterHigh;
+        string adaptador = DisplayConfigGetDeviceInfo(ref a) == 0 ? a.path ?? "" : "";
+        v = (n.devicePath ?? "").IndexOf("MTT", StringComparison.OrdinalIgnoreCase) >= 0 || adaptador.IndexOf("MttVDD", StringComparison.OrdinalIgnoreCase) >= 0
+            || adaptador.IndexOf("ROOT#DISPLAY", StringComparison.OrdinalIgnoreCase) >= 0;
+        cache[chave] = v;
+        return v;
+    }
+
+    public static string Descrever()
+    {
+        uint np, nm;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out np, out nm) != 0) return "?";
+        var paths = new PATH[np]; var modes = new MODE[nm];
+        if (QueryDisplayConfig(QDC_ALL_PATHS, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return "?";
+        var sb = new StringBuilder();
+        for (int i = 0; i < np; i++)
+        {
+            if (paths[i].targetAvailable == 0 && (paths[i].flags & 1) == 0) continue;
+            var n = new TARGET_NAME(); n.type = 2; n.size = Marshal.SizeOf(typeof(TARGET_NAME)); n.adapterLow = paths[i].targetAdapterLow; n.adapterHigh = paths[i].targetAdapterHigh; n.id = paths[i].targetId;
+            DisplayConfigGetDeviceInfo(ref n);
+            var a = new ADAPTER_NAME(); a.type = 4; a.size = Marshal.SizeOf(typeof(ADAPTER_NAME)); a.adapterLow = paths[i].targetAdapterLow; a.adapterHigh = paths[i].targetAdapterHigh;
+            DisplayConfigGetDeviceInfo(ref a);
+            sb.AppendLine(((paths[i].flags & 1) != 0 ? "ATIVO  " : "livre  ") + (Virtual(paths[i]) ? "[virtual] " : "") + n.friendly + " | " + n.devicePath + " | " + a.path);
+        }
+        return sb.ToString();
+    }
+
+    const uint QDC_ALL_PATHS = 1;
+    const uint SDC_APPLY = 0x80, SDC_USE_SUPPLIED = 0x20, SDC_ALLOW_CHANGES = 0x400, SDC_SAVE_TO_DATABASE = 0x200, SDC_TOPOLOGY_EXTEND = 0x4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PATH
+    {
+        public uint sourceAdapterLow; public int sourceAdapterHigh; public uint sourceId; public uint sourceModeIdx; public uint sourceStatus;
+        public uint targetAdapterLow; public int targetAdapterHigh; public uint targetId; public uint targetModeIdx; public uint outputTechnology;
+        public uint rotation; public uint scaling; public uint refreshNum; public uint refreshDen; public uint scanLine; public int targetAvailable; public uint targetStatus;
+        public uint flags;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MODE { public uint infoType; public uint id; public uint adapterLow; public int adapterHigh; public ulong u0, u1, u2, u3, u4, u5; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct TARGET_NAME
+    {
+        public int type; public int size; public uint adapterLow; public int adapterHigh; public uint id;
+        public uint flags; public uint outputTechnology; public ushort edidManufactureId; public ushort edidProductCodeId; public uint connectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string friendly;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string devicePath;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ADAPTER_NAME
+    {
+        public int type; public int size; public uint adapterLow; public int adapterHigh; public uint id;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string path;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVINFO_DATA { public int cbSize; public Guid ClassGuid; public int DevInst; public IntPtr Reserved; }
+
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPaths, out uint numModes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PATH[] paths, ref uint numModes, [Out] MODE[] modes, IntPtr topology);
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint numPaths, [In] PATH[] paths, uint numModes, [In] MODE[] modes, uint flags);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TARGET_NAME r);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref ADAPTER_NAME r);
+    [DllImport("setupapi.dll", SetLastError = true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid classGuid, IntPtr hwnd);
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SetupDiCreateDeviceInfo(IntPtr set, string name, ref Guid classGuid, string desc, IntPtr hwnd, int flags, ref SP_DEVINFO_DATA d);
+    [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiSetDeviceRegistryProperty(IntPtr set, ref SP_DEVINFO_DATA d, int prop, byte[] buf, int size);
+    [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiCallClassInstaller(int fn, IntPtr set, ref SP_DEVINFO_DATA d);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr hwnd, string hwid, string inf, int flags, out bool reboot);
 }

@@ -491,6 +491,9 @@ class TelaTV : Casca
         }
         if (p.Fora && p.Fps > 60) { p.Fps = 60; p.Aviso = "modo trabalho: 60 FPS"; }
         if (so60 && fps == "auto") p.Aviso = "PC da TV simples: 60 FPS para não travar";
+        // no Wi-Fi a taxa fica limitada (50 Mbps): a 120 FPS cada quadro recebe metade dos dados e a imagem borra.
+        // A 60 FPS cada quadro tem o dobro de dados: imagem nítida
+        if (wifi && !p.Fora && fps == "auto" && p.Fps > 60) { p.Fps = 60; p.Aviso = "Wi-Fi: 60 FPS para a imagem ficar nítida"; }
         int auto = BitrateAuto(p.Altura, p.Fps, p.Fora);
         // sem ligação direta, o Tailscale passa por um servidor intermediário, que aguenta menos: taxa menor para não travar
         if (p.Fora && Util.TailscaleIntermediario(ip)) { auto = Math.Min(auto, 8000); p.Aviso = "internet sem ligação direta: taxa menor para não travar"; }
