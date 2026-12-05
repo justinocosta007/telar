@@ -431,7 +431,10 @@ class TelaTV : Casca
             try { jogo.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
             // microfone deste PC (o do fone) vai para o PC Forte enquanto a transmissão estiver aberta
             // só em casa: no acesso a PC de outra pessoa (Tailscale) o microfone não sai daqui
-            if (B("microfone", true) && !plano.Fora)
+            // fone Bluetooth (ex.: JBL): usar o microfone dele derruba o som para o modo de ligação (mono, abafado, baixo).
+            // Só usa se a pessoa marcar "usar mesmo o microfone do fone Bluetooth" nas Configurações
+            string micBt = B("microfone", true) && !plano.Fora ? Microfone.MicrofoneBluetooth() : "";
+            if (B("microfone", true) && !plano.Fora && (micBt == "" || B("micBluetooth", false)))
             {
                 var receptor = jogo;
                 Microfone.Enviar(pc.Ip, () => { try { return !receptor.HasExited; } catch { return false; } });
@@ -786,6 +789,7 @@ class TelaTV : Casca
         Combo(la, "audio", new[] { "stereo|Estéreo", "5.1-surround|Surround 5.1", "7.1-surround|Surround 7.1" }, "stereo", 200);
         Check(s2, "silenciarHost2", "Silenciar o PC Forte durante o streaming (jogo que já estava aberto pode ficar sem som na TV)", false);
         Check(s2, "microfone", "Enviar o microfone deste PC (fone) para o PC Forte. No Discord de lá, escolha o microfone \"Steam Streaming Microphone\"", true);
+        Check(s2, "micBluetooth", "Usar mesmo o microfone de fone Bluetooth (o som do fone fica mono e abafado enquanto o microfone estiver aberto: é o Windows)", false);
         Check(s2, "mudoSemFoco", "Silenciar o áudio quando o TELAR não é a janela ativa", false);
 
         // Host

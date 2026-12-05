@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 19;
+    public const int Versao = 20;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -825,15 +825,17 @@ static class SaidaSom
     [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PolicyConfigClient { }
 
     // { id, nome, "1" se é a saída padrão agora }
-    public static List<string[]> Listar()
+    public static List<string[]> Listar() { return Listar(0); }
+    // fluxo 0 = saídas (alto-falantes, fones), 1 = entradas (microfones)
+    public static List<string[]> Listar(int fluxo)
     {
         var r = new List<string[]>();
         try
         {
             var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
             string padrao = ""; IMMDevice dp;
-            if (en.GetDefaultAudioEndpoint(0, 1, out dp) == 0) dp.GetId(out padrao);
-            IMMDeviceCollection col; en.EnumAudioEndpoints(0, 1, out col);
+            if (en.GetDefaultAudioEndpoint(fluxo, 1, out dp) == 0) dp.GetId(out padrao);
+            IMMDeviceCollection col; en.EnumAudioEndpoints(fluxo, 1, out col);
             int n; col.GetCount(out n);
             var chave = new PropKey { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
             for (int i = 0; i < n; i++)
@@ -843,7 +845,10 @@ static class SaidaSom
                 IPropertyStore ps; d.OpenPropertyStore(0, out ps);
                 PropVar v; ps.GetValue(ref chave, out v);
                 string nome = v.vt == 31 ? Marshal.PtrToStringUni(v.p) : id;
-                r.Add(new[] { id, nome, id == padrao ? "1" : "0" });
+                // aparelho "pai" (por onde está ligado): USB\..., HDAUDIO\..., BTHHFENUM\... (Bluetooth)
+                var chavePai = new PropKey { fmtid = new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"), pid = 2 };
+                PropVar vp; string pai = ps.GetValue(ref chavePai, out vp) == 0 && vp.vt == 31 ? Marshal.PtrToStringUni(vp.p) : "";
+                r.Add(new[] { id, nome, id == padrao ? "1" : "0", pai ?? "" });
             }
         }
         catch (Exception e) { App.AnotarErro(e); }
@@ -904,6 +909,16 @@ static class Microfone
     static void LiberarHdr(IntPtr p) { var h = (WaveHdr)Marshal.PtrToStructure(p, typeof(WaveHdr)); Marshal.FreeHGlobal(h.dados); Marshal.FreeHGlobal(p); }
 
     // ---- PC da TV: grava e envia enquanto 'continuar' for verdadeiro ----
+    // microfone padrão é de fone Bluetooth (viva-voz)? Abrir ele faz o Windows trocar o fone para o modo de ligação:
+    // som mono, abafado e mais baixo. Devolve o nome dele, ou "" se não é.
+    public static string MicrofoneBluetooth()
+    {
+        var mic = SaidaSom.Listar(1).FirstOrDefault(s => s[2] == "1");
+        if (mic == null) return "";
+        string n = mic[1].ToLowerInvariant();
+        return mic[3].ToUpperInvariant().Contains("BTH") || n.Contains("hands-free") || n.Contains("handsfree") || n.Contains("viva-voz") || n.Contains("viva voz") || n.Contains("mãos livres") || n.Contains("headset (") && n.Contains("bluetooth") ? mic[1] : "";
+    }
+
     public static void Enviar(string ip, Func<bool> continuar)
     {
         var t = new Thread(() =>
