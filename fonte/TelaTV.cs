@@ -342,6 +342,12 @@ class TelaTV : Casca
             int c = conectarDeNovo ? -1 : Listar(pc.Ip);
             if (c != 0) c = ConectarSozinho(pc.Ip) ? 0 : c;
             bool ligado = c != 0 && Util.Ligado(pc.Ip);
+            // Wi-Fi de casa: mede a rede de verdade até o PC Forte (1 s a 160 Mbps) antes de escolher taxa e FPS
+            if (c == 0 && Util.WifiAgora() && !Util.Tailscale(pc.Ip))
+            {
+                BeginInvoke((Action)(() => Aviso("Medindo o Wi-Fi até " + pc.Nome + "...", Cores.Laranja)));
+                Medicao = TesteRede.Medir(pc.Ip, 160, 1000);
+            }
             if (IsDisposed || !IsHandleCreated) return;
             try
             {
@@ -446,6 +452,11 @@ class TelaTV : Casca
                         jogo = null;
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                         Activate();
+                        if (resumo != null)
+                        {
+                            var antigos = cfg.Get("tv.historico").Split(new[] { '¦' }, StringSplitOptions.RemoveEmptyEntries).Take(9);
+                            cfg.Set("tv.historico", string.Join("¦", new[] { resumo[3] }.Concat(antigos).ToArray()));
+                        }
                         if (resumo != null) { cfg.Set("tv.ultima", resumo[0]); cfg.Salvar(); Aviso(resumo[0], resumo[1] == "1" ? Cores.Verde : Cores.Laranja); }
                         else Aviso(AvisoPadrao, Cores.Laranja);
                         relogio.Start();
@@ -484,19 +495,42 @@ class TelaTV : Casca
                     var m = Regex.Match(txt, padrao); double d;
                     return m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : -1;
                 };
-                double fps = N(@"Rendering frame rate: ([\d.]+) FPS"), rede = N(@"Frames dropped by your network connection: ([\d.]+)%"),
-                       ritmo = N(@"Frames dropped due to network jitter: ([\d.]+)%"), lat = N(@"Average network latency: (\d+) ms"),
-                       dec = N(@"Average decoding time: ([\d.]+) ms");
+                // tudo medido pelo receptor (bloco "Global video stats" do registro dele); o que faltar vira "indisponível"
+                double fps = N(@"Rendering frame rate: ([\d.]+) FPS"), chegou = N(@"Incoming frame rate from network: ([\d.]+) FPS"),
+                       decFps = N(@"Decoding frame rate: ([\d.]+) FPS"), host = N(@"Host processing latency min/max/average: [\d.]+/[\d.]+/([\d.]+) ms"),
+                       rede = N(@"Frames dropped by your network connection: ([\d.]+)%"), ritmo = N(@"Frames dropped due to network jitter: ([\d.]+)%"),
+                       lat = N(@"Average network latency: (\d+) ms"), varLat = N(@"Average network latency: \d+ ms \(variance: ([\d.]+) ms\)"),
+                       dec = N(@"Average decoding time: ([\d.]+) ms"), fila = N(@"Average frame queue delay: ([\d.]+) ms"),
+                       rend = N(@"Average rendering time \(including monitor V-sync latency\): ([\d.]+) ms");
                 int pedido = int.Parse(v.Groups[3].Value);
-                string s = "Última transmissão: " + v.Groups[1].Value + "x" + v.Groups[2].Value + " a " + (fps >= 0 ? fps.ToString("0") : pedido.ToString()) + " FPS";
+                Func<double, string, string, string> M = (x, fmt, un) => x >= 0 ? x.ToString(fmt) + un : "indisponível";
+                string s = "Última transmissão: " + v.Groups[1].Value + "x" + v.Groups[2].Value + " a " + (fps >= 0 ? fps.ToString("0") : "?") + " de " + pedido + " FPS";
                 double perdidos = Math.Max(0, rede) + Math.Max(0, ritmo);
                 if (rede >= 0) s += "  ·  quadros perdidos " + perdidos.ToString("0.0") + "%";
                 if (lat >= 0) s += "  ·  rede " + lat.ToString("0") + " ms";
                 if (dec >= 0) s += "  ·  decodificação " + dec.ToString("0.0") + " ms";
-                bool bom = (fps < 0 || fps >= pedido * 0.95) && perdidos < 1.5;
-                if (!bom) s += perdidos >= 1.5 ? "  ·  o Wi-Fi perdeu quadros: use a rede 5 GHz perto do roteador ou diminua a taxa nas Configurações"
-                                               : "  ·  este PC não acompanhou o FPS: tente 60 FPS nas Configurações";
-                return new[] { s, bom ? "1" : "0", rede >= 0 ? perdidos.ToString(CultureInfo.InvariantCulture) : "-1" };
+                if (host >= 0) s += "  ·  PC Forte " + host.ToString("0.0") + " ms";
+                // latência somada das etapas medidas (captura+codificação no PC Forte, rede, decodificação, fila, tela)
+                double total = 0; bool temTudo = true;
+                foreach (var x in new[] { host, lat, dec, fila, rend }) { if (x >= 0) total += x; else temTudo = false; }
+                // qual etapa não entregou os FPS pedidos
+                string gargalo = "";
+                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS pela rede: o gargalo é o Wi-Fi ou o PC Forte (perdidos " + perdidos.ToString("0.0") + "%)";
+                else if (dec >= 0 && dec > 1000.0 / pedido * 0.8) gargalo = "a decodificação leva " + dec.ToString("0.0") + " ms, perto do limite de " + (1000.0 / pedido).ToString("0.0") + " ms por quadro: o gargalo é este PC";
+                else if (fps >= 0 && fps < pedido * 0.95) gargalo = "chegaram " + M(chegou, "0", "") + " FPS mas a tela mostrou " + fps.ToString("0") + ": o gargalo é a renderização/TV deste PC";
+                else if (perdidos >= 1.5) gargalo = "o Wi-Fi perdeu " + perdidos.ToString("0.0") + "% dos quadros (isso pisca a imagem)";
+                bool bom = gargalo == "";
+                if (!bom) s += "  ·  " + gargalo;
+                // histórico detalhado (Configurações > Estatísticas), as 10 últimas
+                string linha = DateTime.Now.ToString("dd/MM HH:mm") + " | " + v.Groups[1].Value + "x" + v.Groups[2].Value + " pedido " + pedido + " FPS" +
+                    " | recebido " + M(chegou, "0.0", "") + " · decodificado " + M(decFps, "0.0", "") + " · mostrado " + M(fps, "0.0", "") + " FPS" +
+                    " | perdidos rede " + M(rede, "0.00", "%") + " · jitter " + M(ritmo, "0.00", "%") +
+                    " | PC Forte (captura+codificação) " + M(host, "0.0", " ms") + " · rede " + M(lat, "0", " ms") + " (variação " + M(varLat, "0", " ms") + ")" +
+                    " · decodificação " + M(dec, "0.00", " ms") + " · fila " + M(fila, "0.00", " ms") + " · tela " + M(rend, "0.00", " ms") +
+                    " | total " + (temTudo ? total.ToString("0.0") + " ms (soma das etapas medidas)" : "indisponível") +
+                    (Medicao != null && (DateTime.Now - Medicao.Quando).TotalHours < 3 ? " | teste de rede: " + Medicao : "") +
+                    (bom ? " | OK" : " | " + gargalo);
+                return new[] { s, bom ? "1" : "0", rede >= 0 ? perdidos.ToString(CultureInfo.InvariantCulture) : "-1", linha.Replace("\n", " ").Replace("¦", "|") };
             }
         }
         catch { }
@@ -505,6 +539,8 @@ class TelaTV : Casca
 
     // ---------------- plano de transmissão ----------------
     public class PlanoTx { public int Largura, Altura, Fps, Kbps; public bool Fora, Wifi; public string Aviso = ""; }
+    // última medição real do Wi-Fi até o PC Forte (vale por 2 minutos)
+    public static TesteRede.Resultado Medicao;
 
     // em tela cheia o receptor muda a TV para a taxa de atualização do FPS (ex.: 120 Hz), então vale a maior que ela aceita
     PlanoTx Plano(string ip) { return Resolver(ip, cfg, G("exibicao", "fullscreen") == "fullscreen" ? Tela.MaxHz() : Tela.Atual()[2], Util.WifiAgora()); }
@@ -546,19 +582,41 @@ class TelaTV : Casca
             // Windows mede agora (o Wi-Fi entrega na prática metade disso, e sobra folga para não perder pacotes).
             // Depois de cada jogo o TELAR aprende com o que a TV recebeu de verdade (WifiAprendeu): sobe 10% quando
             // não perdeu nada, desce 20% quando perdeu quadros. Muda devagar para a qualidade não ficar oscilando.
-            int teto = TetoWifi();
             int aprendido; int.TryParse(cfg.Get("tv.wifiAprendido"), out aprendido);
-            int wifiKbps = aprendido > 0 ? Math.Min(aprendido, teto + teto / 5) : Math.Min(teto, 60000);
-            auto = Math.Min(auto, wifiKbps);
-            // 120 FPS só quando cada quadro recebe dados suficientes (1440p: ~0,6 Mbit por quadro); senão 60 FPS nítidos
-            double porQuadro = p.Altura >= 2160 ? 1.2 : p.Altura >= 1440 ? 0.6 : 0.35;
-            if (fps == "auto" && p.Fps > 60 && perfil != "latencia" && auto / 1000.0 / p.Fps < porQuadro)
+            var m = Medicao;
+            bool medido = m != null && m.Ip == ip && (DateTime.Now - m.Quando).TotalMinutes < 2;
+            int wifiKbps;
+            string origem;
+            if (medido)
+            {
+                // medição real: usa 75% do que chegou (folga para os quadros maiores das cenas rápidas); menos se perdeu pacotes
+                double fator = m.Perda < 1 ? 0.75 : m.Perda < 3 ? 0.65 : 0.5;
+                wifiKbps = (int)(m.Mbps * fator) * 1000;
+                // jogo anterior perdeu quadros com uma taxa menor que essa: não passa muito dela
+                if (aprendido > 0) wifiKbps = Math.Min(wifiKbps, aprendido + aprendido / 4);
+                origem = "medido " + m.ToString();
+            }
+            else
+            {
+                int teto = TetoWifi();
+                wifiKbps = aprendido > 0 ? Math.Min(aprendido, teto + teto / 5) : Math.Min(teto, 60000);
+                origem = "estimado pela velocidade de ligação (o PC Forte não respondeu ao teste)";
+            }
+            wifiKbps = Math.Max(15000, Math.Min(110000, wifiKbps)) / 1000 * 1000;
+            // 1440p a 120 FPS nítido pede ~60 Mbps (0,5 Mbit por quadro em HEVC). Abaixo disso a imagem borra e pisca:
+            // o automático usa 60 FPS e diz qual é o gargalo. Baixa latência mantém 120 mesmo assim.
+            double minimo120 = p.Altura >= 2160 ? 110000 : p.Altura >= 1440 ? 60000 : 35000;
+            if (p.Fps > 60 && wifiKbps < minimo120 && fps == "auto" && perfil != "latencia")
             {
                 p.Fps = 60;
                 auto = Math.Min(BitrateAuto(p.Altura, 60, false), wifiKbps);
-                p.Aviso = "Wi-Fi a " + (auto / 1000) + " Mbps: 60 FPS para a imagem ficar nítida";
+                p.Aviso = "Wi-Fi entrega pouco para 120 FPS nítidos (" + origem + "; precisa ~" + (minimo120 / 1000) + " Mbps): usando 60 FPS";
             }
-            else p.Aviso = "Wi-Fi medido: " + (auto / 1000) + " Mbps";
+            else
+            {
+                auto = Math.Min(wifiKbps, p.Fps > 60 ? 100000 : 60000);
+                p.Aviso = "Wi-Fi " + origem;
+            }
         }
         string br = G("bitrate", "auto");
         p.Kbps = br == "auto" ? auto : int.Parse(br);
@@ -582,7 +640,7 @@ class TelaTV : Casca
         int novo = kbpsUsado;
         if (perdidos >= 1.5) novo = (int)(kbpsUsado * 0.8);
         else if (perdidos < 0.3 && minutos >= 2) novo = (int)(kbpsUsado * 1.1);
-        novo = Math.Max(15000, Math.Min(TetoWifi() + TetoWifi() / 5, novo)) / 1000 * 1000;
+        novo = Math.Max(15000, Math.Min(110000, novo)) / 1000 * 1000;
         cfg.Set("tv.wifiAprendido", novo.ToString()); cfg.Salvar();
     }
 
@@ -698,6 +756,28 @@ class TelaTV : Casca
         Check(l2, "ritmo", "Ritmo do quadro", wifi);
         Check(s1, "hdr", "Habilitar HDR", false);
         Rotulo(s1, "Sincronização vertical: imagem sem rasgos na TV. Ritmo do quadro: imagem mais lisa no Wi-Fi (o TELAR liga sozinho quando a TV está no Wi-Fi).", 8.5f, Color.FromArgb(190, 190, 190));
+
+        // Estatísticas: o que o receptor mediu de verdade nas últimas transmissões
+        var sE = Secao(esq, "Estatísticas das últimas transmissões (medidas neste PC)", largura);
+        var hist = cfg.Get("tv.historico").Split(new[] { '¦' }, StringSplitOptions.RemoveEmptyEntries);
+        if (hist.Length == 0) Rotulo(sE, "Nenhuma ainda. Jogue e volte aqui: aparecem os FPS recebidos e mostrados, perdas, latência de cada etapa e qual é o gargalo.", 8.5f, Color.FromArgb(190, 190, 190));
+        foreach (var h in hist.Take(5)) Rotulo(sE, h.Replace(" | ", "\n"), 8.5f, Color.White);
+        var bMedir = new Button { Text = "Medir o Wi-Fi até o PC Forte agora", FlatStyle = FlatStyle.Flat, ForeColor = Color.White, BackColor = Color.FromArgb(70, 70, 70), AutoSize = true };
+        bMedir.FlatAppearance.BorderSize = 0;
+        var lMed = Rotulo(sE, Medicao != null ? "Último teste: " + Medicao : "", 9f, Color.White);
+        bMedir.Click += delegate
+        {
+            var forte = lista.Where(x => x.Online && !Util.Tailscale(x.Ip)).OrderByDescending(x => x.Ultimo).FirstOrDefault();
+            if (forte == null) { lMed.Text = "Nenhum PC Forte da rede de casa online."; return; }
+            lMed.Text = "Medindo até " + forte.Nome + "..."; bMedir.Enabled = false;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var r = TesteRede.Medir(forte.Ip, 160, 1500);
+                if (r != null) Medicao = r;
+                try { BeginInvoke((Action)(() => { bMedir.Enabled = true; lMed.Text = r != null ? "Teste até " + forte.Nome + ": " + r + ". Taxa de jogo segura: ~" + (int)(r.Mbps * (r.Perda < 1 ? 0.75 : 0.6)) + " Mbps" : "O PC Forte não respondeu (ele precisa do TELAR v19 ou mais novo)."; })); } catch { }
+            });
+        };
+        sE.Controls.Add(bMedir);
 
         // Áudio
         var s2 = Secao(esq, "Configurações de Áudio", largura);

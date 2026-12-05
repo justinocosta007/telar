@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 18;
+    public const int Versao = 19;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -989,6 +989,8 @@ static class Microfone
                 byte[] d; IPEndPoint de = null;
                 try { d = udp.Receive(ref de); }
                 catch { fechar(); continue; } // 3 s sem voz: solta o aparelho de som
+                // pedido de teste de rede do PC da TV: responde com uma rajada medida (TesteRede)
+                if (d.Length >= 8 && d[0] == 'T' && d[1] == 'Q' && Util.Confiavel(de.Address.ToString())) { TesteRede.Responder(d, de, udp); continue; }
                 if (d.Length < 6 || d[0] != 'T' || d[1] != 'M' || !Util.Confiavel(de.Address.ToString())) continue;
                 try
                 {
@@ -1026,6 +1028,90 @@ static class Microfone
     {
         Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Microfone\"", 20000);
         Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Microfone\" dir=in action=allow protocol=udp localport=" + Porta + " remoteip=localsubnet,100.64.0.0/10 enable=yes", 20000);
+    }
+}
+
+// teste real de rede antes de jogar no Wi-Fi: o PC da TV pede, o PC Forte manda uma rajada de pacotes do tamanho dos
+// de vídeo no ritmo pedido (pela mesma porta do microfone, já liberada no firewall), e o PC da TV mede o que chegou:
+// Mbps entregues, perda e jitter. A taxa do jogo sai dessa medição, não de um número fixo.
+static class TesteRede
+{
+    const int Tam = 1200;
+    public class Resultado { public double Mbps, Perda, JitterMs; public DateTime Quando; public string Ip; public override string ToString() { return Mbps.ToString("0") + " Mbps entregues, perda " + Perda.ToString("0.0") + "%, jitter " + JitterMs.ToString("0.0") + " ms"; } }
+    static DateTime ultimo = DateTime.MinValue;
+
+    // PC Forte: TQ + id(2) + Mbps(2) + ms(2)
+    // responde pelo mesmo socket da porta 47700: o firewall do PC da TV só deixa entrar a resposta vinda da porta que ele chamou
+    public static void Responder(byte[] d, IPEndPoint para, UdpClient u)
+    {
+        lock (typeof(TesteRede)) { if ((DateTime.Now - ultimo).TotalSeconds < 2) return; ultimo = DateTime.Now; }
+        int mbps = Math.Min(300, (d[4] << 8) | d[5]), ms = Math.Min(2000, (d[6] << 8) | d[7]);
+        byte id0 = d[2], id1 = d[3];
+        new Thread(() =>
+        {
+            try
+            {
+                {
+                    var pk = new byte[Tam]; pk[0] = (byte)'T'; pk[1] = (byte)'R'; pk[2] = id0; pk[3] = id1;
+                    long total = (long)mbps * 1000000 / 8 / Tam * ms / 1000;
+                    var sw = Stopwatch.StartNew();
+                    for (long i = 0; i < total; i++)
+                    {
+                        // ritmo certinho: o pacote i sai no instante i × duração / total
+                        while (sw.Elapsed.TotalMilliseconds < i * (double)ms / total) Thread.SpinWait(20);
+                        BitConverter.GetBytes((int)i).CopyTo(pk, 4);
+                        BitConverter.GetBytes((int)total).CopyTo(pk, 8);
+                        BitConverter.GetBytes(sw.Elapsed.Ticks).CopyTo(pk, 12);
+                        try { u.Send(pk, Tam, para); } catch { }
+                    }
+                }
+            }
+            catch (Exception e) { App.AnotarErro(e); }
+        }) { IsBackground = true, Priority = ThreadPriority.Highest, Name = "TELAR teste de rede" }.Start();
+    }
+
+    // PC da TV: pede 'mbps' por 'ms' e mede. null se o PC Forte não respondeu (versão antiga ou firewall)
+    public static Resultado Medir(string ip, int mbps, int ms)
+    {
+        try
+        {
+            using (var u = new UdpClient(0))
+            {
+                u.Client.ReceiveBufferSize = 16 * 1024 * 1024;
+                u.Client.ReceiveTimeout = 1500;
+                var id = new byte[2]; new Random().NextBytes(id);
+                var q = new byte[] { (byte)'T', (byte)'Q', id[0], id[1], (byte)(mbps >> 8), (byte)mbps, (byte)(ms >> 8), (byte)ms };
+                u.Send(q, q.Length, ip, Microfone.Porta);
+                var sw = Stopwatch.StartNew();
+                int recebidos = 0, total = 0; long bytes = 0; double primeiro = -1, ultimoT = 0;
+                double atrasoAnt = double.NaN, somaJitter = 0; int nJitter = 0;
+                IPEndPoint de = null;
+                while (sw.ElapsedMilliseconds < ms + 3000)
+                {
+                    byte[] d;
+                    try { d = u.Receive(ref de); } catch { if (recebidos > 0) break; else continue; }
+                    if (d.Length < 20 || d[0] != 'T' || d[1] != 'R' || d[2] != id[0] || d[3] != id[1]) continue;
+                    double agora = sw.Elapsed.TotalMilliseconds;
+                    if (primeiro < 0) primeiro = agora;
+                    ultimoT = agora; recebidos++; bytes += d.Length;
+                    total = BitConverter.ToInt32(d, 8);
+                    double enviado = BitConverter.ToInt64(d, 12) / 10000.0;
+                    double atraso = agora - enviado; // relógios diferentes: só a variação importa
+                    if (!double.IsNaN(atrasoAnt)) { somaJitter += Math.Abs(atraso - atrasoAnt); nJitter++; }
+                    atrasoAnt = atraso;
+                }
+                if (recebidos < 10 || total <= 0) return null;
+                double dur = Math.Max(ms * 0.5, ultimoT - primeiro);
+                return new Resultado
+                {
+                    Ip = ip, Quando = DateTime.Now,
+                    Mbps = bytes * 8.0 / (dur / 1000.0) / 1e6, // bits por segundo do primeiro ao último pacote
+                    Perda = Math.Max(0, 100.0 * (total - recebidos) / total),
+                    JitterMs = nJitter > 0 ? somaJitter / nJitter : 0
+                };
+            }
+        }
+        catch (Exception e) { App.AnotarErro(e); return null; }
     }
 }
 
