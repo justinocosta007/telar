@@ -58,6 +58,13 @@ class TelaTV : Casca
             int f; if (Util.WifiAgora() && int.TryParse(cfg.Get("tv.fps"), out f) && f > 60) cfg.Set("tv.fps", "auto");
             cfg.Set("tv.fpsV18", "1"); cfg.Salvar();
         }
+        // v29: o FPS tinha ficado em 60 por causa do Forza (o jogo não passava de ~65 no PC Forte); o usuário quer 120 em tudo
+        if (cfg.Get("tv.fpsV29") == "")
+        {
+            if (cfg.Get("tv.fps") == "60") cfg.Set("tv.fps", "auto");
+            if (cfg.Get("tv.perfil") == "qualidade") cfg.Set("tv.perfil", "auto");
+            cfg.Set("tv.fpsV29", "1"); cfg.Salvar();
+        }
         // v21: a taxa aprendida caiu para ~28 Mbps por descartes da tela contados como perda do Wi-Fi: recomeça da medição
         if (cfg.Get("tv.wifiV21") == "") { cfg.Set("tv.wifiAprendido", ""); cfg.Set("tv.wifiV21", "1"); cfg.Salvar(); }
         // v15: som surround (5.1/7.1) numa TV de 2 canais fica mudo ou baixo (a mistura para estéreo abaixa o volume):
@@ -616,7 +623,8 @@ class TelaTV : Casca
             // o automático usa 60 FPS e diz qual é o gargalo. Baixa latência mantém 120 mesmo assim.
             // medido no PC da TV: 1440p 120 FPS a 50 Mbps chegou com 118,6 FPS e 0,44% de perda: 40 Mbps já bastam
             double minimo120 = p.Altura >= 2160 ? 90000 : p.Altura >= 1440 ? 40000 : 25000;
-            if (p.Fps > 60 && wifiKbps < minimo120 && fps == "auto" && perfil != "latencia")
+            // v29: o usuário prefere 120 sempre (menus e mouse bem mais fluidos); quem quer 60 escolhe na mão ou no perfil Qualidade
+            if (false && p.Fps > 60 && wifiKbps < minimo120 && fps == "auto" && perfil != "latencia")
             {
                 p.Fps = 60;
                 auto = Math.Min(BitrateAuto(p.Altura, 60, false), wifiKbps);
@@ -742,7 +750,7 @@ class TelaTV : Casca
         Rotulo(s1, "Automático e Equilibrado: no Wi-Fi a taxa vem da velocidade medida e se ajusta depois de cada jogo; 120 FPS só quando sobra taxa para a imagem ficar nítida.", 8.5f, Color.FromArgb(190, 190, 190));
         var linha = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 4, 0, 4) };
         var cRes = Combo(linha, "res", new[] { "auto|Automático (Quad HD 1440p)", "720|720p", "1080|1080p", "1440|1440p", "2160|4K" }, "auto", 210);
-        var cFps = Combo(linha, "fps", new[] { "auto|Automático (120, ou 60)", "30|30 FPS", "60|60 FPS", "90|90 FPS", "120|120 FPS", "144|144 FPS" }, "auto", 210);
+        var cFps = Combo(linha, "fps", new[] { "auto|Automático (120)", "30|30 FPS", "60|60 FPS", "90|90 FPS", "120|120 FPS", "144|144 FPS" }, "auto", 210);
         s1.Controls.Add(linha);
         var lBit = Rotulo(s1, "", 10f, Color.White);
         Rotulo(s1, "Diminua a taxa de bits em conexões mais lentas. Aumente para melhorar a imagem.", 8.5f, Color.FromArgb(190, 190, 190));
