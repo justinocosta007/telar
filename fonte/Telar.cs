@@ -4,7 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Linq;
 using System.Management;
 using System.Net;
@@ -23,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 13;
+    public const int Versao = 14;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -329,6 +331,28 @@ static class Util
         }
         catch { }
         return false;
+    }
+
+    // velocidade real do Wi-Fi agora, medida pelo Windows: { menor taxa de ligação em Mbps (recepção/envio), sinal em % }.
+    // null quando não deu para ler (sem Wi-Fi ou outro idioma estranho)
+    public static int[] WifiLigacao()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("netsh", "wlan show interfaces") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = System.Text.Encoding.GetEncoding(850) };
+            string txt;
+            using (var p = Process.Start(psi)) { txt = p.StandardOutput.ReadToEnd(); p.WaitForExit(5000); }
+            int taxa = int.MaxValue, sinal = -1;
+            foreach (var linha in txt.Split('\n'))
+            {
+                var m = Regex.Match(linha, @"\(Mbps\)\s*:\s*([\d.,]+)");
+                if (m.Success) { double d; if (double.TryParse(m.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d > 0) taxa = Math.Min(taxa, (int)d); continue; }
+                var s = Regex.Match(linha, @":\s*(\d{1,3})%\s*$");
+                if (s.Success && sinal < 0) sinal = int.Parse(s.Groups[1].Value);
+            }
+            return taxa == int.MaxValue ? null : new[] { taxa, sinal };
+        }
+        catch { return null; }
     }
 
     // endereço da rede de casa (não é Tailscale nem internet)
@@ -1368,6 +1392,11 @@ class TelaForte : Casca
         bConvidar.FlatAppearance.BorderColor = Cores.Laranja;
         bConvidar.Click += delegate { Convidar(); };
         botoesHeroi.Controls.Add(bConvidar);
+        // derruba quem estiver vendo este PC agora (TV ou PC de fora). Ele continua pareado e pode entrar de novo
+        var bDesconectar = new Button { Text = "⏏ Desconectar", AutoSize = true, FlatStyle = FlatStyle.Flat, ForeColor = Color.White, BackColor = Cores.Fundo, Font = new Font("Segoe UI", 10f), Cursor = Cursors.Hand, Margin = new Padding(8, 0, 2, 0), Height = 30 };
+        bDesconectar.FlatAppearance.BorderColor = Color.FromArgb(120, 120, 120);
+        bDesconectar.Click += delegate { Encerrar(); };
+        botoesHeroi.Controls.Add(bDesconectar);
         Heroi("Este dispositivo", Environment.MachineName);
         MarcadorEndereco("Este é o PC Forte. Para jogar, abra o TELAR no PC da TV e clique neste PC.");
         tEndereco.ReadOnly = true; bConectar.Enabled = false;

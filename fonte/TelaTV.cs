@@ -142,6 +142,7 @@ class TelaTV : Casca
     void MostrarMenu()
     {
         var m = new ContextMenuStrip();
+        if (Jogando) m.Items.Add("Desconectar do PC Forte (fecha a transmissão)", null, delegate { Desconectar(); });
         m.Items.Add("Configurações", null, delegate { MostrarConfig(); });
         m.Items.Add("Adicionar PC pelo endereço...", null, delegate { AdicionarManual(); });
         m.Items.Add("Convidar o PC de outra cidade (código)...", null, delegate
@@ -153,6 +154,14 @@ class TelaTV : Casca
         m.Items.Add("Procurar PCs agora", null, delegate { Procurar(); });
         m.Items.Add("Como usar", null, delegate { Ajuda(); });
         m.Show(bMenu, new Point(bMenu.Width - m.Width, bMenu.Height));
+    }
+
+    // fecha a transmissão aberta aqui (o mesmo que Ctrl+Alt+Shift+Q). Os PCs continuam pareados: clicar de novo reconecta
+    void Desconectar()
+    {
+        var aberto = ReceptorTransmitindo();
+        try { if (jogo != null && !jogo.HasExited) jogo.Kill(); else if (aberto != null) aberto.Kill(); } catch { }
+        Aviso("Desconectado do PC Forte. Clique nele para entrar de novo.", Cores.Laranja);
     }
 
     // ---------------- transmissão aberta ----------------
@@ -396,6 +405,9 @@ class TelaTV : Casca
                 if (IsDisposed) return;
                 // o que a TV recebeu de verdade (resolução, FPS, perdas), lido no registro do receptor
                 var resumo = ResumoUltimaTransmissao(desde);
+                // Wi-Fi de casa com taxa automática: aprende a taxa da próxima vez com as perdas desta
+                if (resumo != null && plano.Wifi && !plano.Fora && G("bitrate", "auto") == "auto")
+                    try { WifiAprendeu(cfg, plano.Kbps, double.Parse(resumo[2], CultureInfo.InvariantCulture), (DateTime.Now - desde).TotalMinutes); } catch { }
                 try
                 {
                     BeginInvoke((Action)(() =>
@@ -453,7 +465,7 @@ class TelaTV : Casca
                 bool bom = (fps < 0 || fps >= pedido * 0.95) && perdidos < 1.5;
                 if (!bom) s += perdidos >= 1.5 ? "  ·  o Wi-Fi perdeu quadros: use a rede 5 GHz perto do roteador ou diminua a taxa nas Configurações"
                                                : "  ·  este PC não acompanhou o FPS: tente 60 FPS nas Configurações";
-                return new[] { s, bom ? "1" : "0" };
+                return new[] { s, bom ? "1" : "0", rede >= 0 ? perdidos.ToString(CultureInfo.InvariantCulture) : "-1" };
             }
         }
         catch { }
@@ -491,17 +503,56 @@ class TelaTV : Casca
         }
         if (p.Fora && p.Fps > 60) { p.Fps = 60; p.Aviso = "modo trabalho: 60 FPS"; }
         if (so60 && fps == "auto") p.Aviso = "PC da TV simples: 60 FPS para não travar";
-        // no Wi-Fi a taxa fica limitada (50 Mbps): a 120 FPS cada quadro recebe metade dos dados e a imagem borra.
-        // A 60 FPS cada quadro tem o dobro de dados: imagem nítida
-        if (wifi && !p.Fora && fps == "auto" && p.Fps > 60) { p.Fps = 60; p.Aviso = "Wi-Fi: 60 FPS para a imagem ficar nítida"; }
+        string perfil = G("perfil", "auto");
+        // perfil Qualidade máxima: 60 FPS (cada quadro recebe o dobro de dados que a 120)
+        if (perfil == "qualidade" && fps == "auto" && p.Fps > 60) p.Fps = 60;
         int auto = BitrateAuto(p.Altura, p.Fps, p.Fora);
         // sem ligação direta, o Tailscale passa por um servidor intermediário, que aguenta menos: taxa menor para não travar
         if (p.Fora && Util.TailscaleIntermediario(ip)) { auto = Math.Min(auto, 8000); p.Aviso = "internet sem ligação direta: taxa menor para não travar"; }
-        // Wi-Fi não aguenta a taxa do cabo sem perder pacotes (é isso que trava a imagem): até 50 Mbps
-        if (wifi && !p.Fora) auto = Math.Min(auto, 50000);
+        if (wifi && !p.Fora)
+        {
+            // Wi-Fi: a taxa sai da medição, não de um número fixo. Ponto de partida = 40% da velocidade de ligação que o
+            // Windows mede agora (o Wi-Fi entrega na prática metade disso, e sobra folga para não perder pacotes).
+            // Depois de cada jogo o TELAR aprende com o que a TV recebeu de verdade (WifiAprendeu): sobe 10% quando
+            // não perdeu nada, desce 20% quando perdeu quadros. Muda devagar para a qualidade não ficar oscilando.
+            int teto = TetoWifi();
+            int aprendido; int.TryParse(cfg.Get("tv.wifiAprendido"), out aprendido);
+            int wifiKbps = aprendido > 0 ? Math.Min(aprendido, teto + teto / 5) : Math.Min(teto, 60000);
+            auto = Math.Min(auto, wifiKbps);
+            // 120 FPS só quando cada quadro recebe dados suficientes (1440p: ~0,6 Mbit por quadro); senão 60 FPS nítidos
+            double porQuadro = p.Altura >= 2160 ? 1.2 : p.Altura >= 1440 ? 0.6 : 0.35;
+            if (fps == "auto" && p.Fps > 60 && perfil != "latencia" && auto / 1000.0 / p.Fps < porQuadro)
+            {
+                p.Fps = 60;
+                auto = Math.Min(BitrateAuto(p.Altura, 60, false), wifiKbps);
+                p.Aviso = "Wi-Fi a " + (auto / 1000) + " Mbps: 60 FPS para a imagem ficar nítida";
+            }
+            else p.Aviso = "Wi-Fi medido: " + (auto / 1000) + " Mbps";
+        }
         string br = G("bitrate", "auto");
         p.Kbps = br == "auto" ? auto : int.Parse(br);
         return p;
+    }
+
+    // maior taxa que o Wi-Fi atual aguenta com folga: 40% da velocidade de ligação medida pelo Windows (20 a 150 Mbps).
+    // Sinal fraco (abaixo de 60%) varia muito: usa só 30%
+    public static int TetoWifi()
+    {
+        var w = Util.WifiLigacao();
+        if (w == null) return 50000;
+        double fator = w[1] >= 0 && w[1] < 60 ? 0.30 : 0.40;
+        return Math.Max(20000, Math.Min(150000, (int)(w[0] * fator) * 1000)) / 1000 * 1000;
+    }
+
+    // depois do jogo no Wi-Fi: ajusta a taxa da próxima vez pelo que a TV recebeu de verdade
+    public static void WifiAprendeu(Config cfg, int kbpsUsado, double perdidos, double minutos)
+    {
+        if (kbpsUsado <= 0 || perdidos < 0) return;
+        int novo = kbpsUsado;
+        if (perdidos >= 1.5) novo = (int)(kbpsUsado * 0.8);
+        else if (perdidos < 0.3 && minutos >= 2) novo = (int)(kbpsUsado * 1.1);
+        novo = Math.Max(15000, Math.Min(TetoWifi() + TetoWifi() / 5, novo)) / 1000 * 1000;
+        cfg.Set("tv.wifiAprendido", novo.ToString()); cfg.Salvar();
     }
 
     public static int BitrateAuto(int altura, int fps, bool fora)
@@ -528,11 +579,18 @@ class TelaTV : Casca
         // fora de casa = trabalho remoto: imagem suave na internet, mouse de área de trabalho
         // e cores 4:4:4 (texto mais nítido) quando a placa do PC Forte suportar
         if (p.Fora) { vsync = true; ritmo = true; mouseRemoto = true; yuv444 = true; }
+        // perfil Baixa latência: sem esperar a TV (V-Sync) e sem segurar quadro (ritmo): resposta mais rápida,
+        // pode aparecer algum rasgo na imagem. Qualidade máxima: imagem lisa, segura um quadro
+        else if (G("perfil", "auto") == "latencia") { vsync = false; ritmo = false; }
+        else if (G("perfil", "auto") == "qualidade") { vsync = true; ritmo = true; }
         a.Append(vsync ? " --vsync" : " --no-vsync");
         a.Append(vsync && ritmo ? " --frame-pacing" : " --no-frame-pacing");
         a.Append(B("hdr", false) ? " --hdr" : " --no-hdr");
         a.Append(" --audio-config " + G("audio", "stereo"));
-        a.Append(B("silenciarHost", true) ? " --no-audio-on-host" : " --audio-on-host");
+        // som: o motor grava direto do alto-falante que o PC Forte já usa (o mesmo que os jogos abertos usam), então
+        // tudo que toca lá sai aqui na TV. Silenciar lá troca para um alto-falante virtual, e jogo que já estava aberto
+        // continua no fone antigo: a TV fica muda. Por isso o padrão agora é não silenciar
+        a.Append(B("silenciarHost2", false) ? " --no-audio-on-host" : " --audio-on-host");
         a.Append(B("mudoSemFoco", false) ? " --mute-on-focus-loss" : " --no-mute-on-focus-loss");
         a.Append(B("otimizarJogo", true) ? " --game-optimization" : " --no-game-optimization");
         a.Append(B("sairDepois", false) ? " --quit-after" : " --no-quit-after");
@@ -572,6 +630,10 @@ class TelaTV : Casca
         var s1 = Secao(esq, "Configurações Básicas", largura);
         Rotulo(s1, "Resolução e FPS", 11f, Color.White);
         Rotulo(s1, "Valores muito altos para o seu PC ou rede podem causar atraso, engasgos ou erros. Esta TV aceita até " + hz + " Hz" + (wifi ? " · conectado pelo Wi-Fi" : " · conectado pelo cabo") + ".", 8.5f, Color.FromArgb(190, 190, 190));
+        Rotulo(s1, "Perfil", 10f, Color.White);
+        var lp = new FlowLayoutPanel { AutoSize = true }; s1.Controls.Add(lp);
+        var cPerfil = Combo(lp, "perfil", new[] { "auto|Automático (Recomendado)", "qualidade|Qualidade máxima (60 FPS, imagem mais limpa)", "equilibrado|Equilibrado", "latencia|Baixa latência (120 FPS, sem V-Sync)" }, "auto", 360);
+        Rotulo(s1, "Automático e Equilibrado: no Wi-Fi a taxa vem da velocidade medida e se ajusta depois de cada jogo; 120 FPS só quando sobra taxa para a imagem ficar nítida.", 8.5f, Color.FromArgb(190, 190, 190));
         var linha = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 4, 0, 4) };
         var cRes = Combo(linha, "res", new[] { "auto|Automático (Quad HD 1440p)", "720|720p", "1080|1080p", "1440|1440p", "2160|4K" }, "auto", 210);
         var cFps = Combo(linha, "fps", new[] { "auto|Automático (120, ou 60)", "30|30 FPS", "60|60 FPS", "90|90 FPS", "120|120 FPS", "144|144 FPS" }, "auto", 210);
@@ -595,6 +657,7 @@ class TelaTV : Casca
         bAuto.Click += delegate { cfg.Set("tv.bitrate", "auto"); cfg.Salvar(); atualizarBit(); };
         cRes.SelectedIndexChanged += delegate { if (!mexendo) atualizarBit(); };
         cFps.SelectedIndexChanged += delegate { if (!mexendo) atualizarBit(); };
+        cPerfil.SelectedIndexChanged += delegate { if (!mexendo) atualizarBit(); };
         atualizarBit();
         Rotulo(s1, "Modo de exibição", 10f, Color.White);
         var lm = new FlowLayoutPanel { AutoSize = true }; s1.Controls.Add(lm);
@@ -610,7 +673,7 @@ class TelaTV : Casca
         Rotulo(s2, "Configurações de áudio", 10f, Color.White);
         var la = new FlowLayoutPanel { AutoSize = true }; s2.Controls.Add(la);
         Combo(la, "audio", new[] { "stereo|Estéreo", "5.1-surround|Surround 5.1", "7.1-surround|Surround 7.1" }, "stereo", 200);
-        Check(s2, "silenciarHost", "Silenciar os alto-falantes do PC Forte durante o streaming", true);
+        Check(s2, "silenciarHost2", "Silenciar o PC Forte durante o streaming (jogo que já estava aberto pode ficar sem som na TV)", false);
         Check(s2, "mudoSemFoco", "Silenciar o áudio quando o TELAR não é a janela ativa", false);
 
         // Host
