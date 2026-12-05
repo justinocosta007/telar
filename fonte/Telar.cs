@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 26;
+    public const int Versao = 27;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -2286,6 +2286,17 @@ static class MonitorVirtual
     }
 
     static bool? ultimoVirtual;
+    static DateTime fisicaDesde = DateTime.MinValue;
+
+    // v27: medido em 05/12 às 13:03: o LG apareceu e sumiu 3 vezes em 26 s durante o jogo, e a cada troca o motor reinicia a captura
+    // (travada de ~1/4 s e pacotes descartados). Com alguém jogando, só devolve a imagem ao LG depois de 15 s seguidos ligado
+    static bool FisicaFirme(bool ligada)
+    {
+        if (!ligada) { fisicaDesde = DateTime.MinValue; return false; }
+        if (fisicaDesde == DateTime.MinValue) fisicaDesde = DateTime.Now;
+        double s = (DateTime.Now - fisicaDesde).TotalSeconds;
+        return s >= 15 || (s >= 3 && !EmUso());
+    }
 
     public static void Ajustar()
     {
@@ -2300,6 +2311,7 @@ static class MonitorVirtual
             if (virt) { if (ativo) virtualAtivo = true; else if (paths[i].targetAvailable != 0 && virtualLivre < 0) virtualLivre = i; }
             else { if (ativo) fisicaAtiva = true; if (paths[i].targetAvailable != 0) fisicaLigada = true; }
         }
+        if (!fisicaLigada || fisicaAtiva) FisicaFirme(false);
         if (virtualAtivo && fisicaAtiva)
         {
             // monitor de verdade ligado: tira o virtual (as janelas não vão parar numa tela invisível)
@@ -2308,7 +2320,7 @@ static class MonitorVirtual
             int r = SetDisplayConfig((uint)ficam.Count, ficam.ToArray(), nm, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
             Mudou(false, r);
         }
-        else if (virtualAtivo && !fisicaAtiva && fisicaLigada)
+        else if (virtualAtivo && !fisicaAtiva && fisicaLigada && FisicaFirme(true))
         {
             // v25: monitor de verdade ligado mas apagado no Windows (ex.: o PC iniciou só com o virtual): devolve a imagem a ele.
             // Gravar no Windows faz a próxima inicialização já começar no monitor de verdade
