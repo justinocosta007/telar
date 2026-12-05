@@ -58,6 +58,8 @@ class TelaTV : Casca
             int f; if (Util.WifiAgora() && int.TryParse(cfg.Get("tv.fps"), out f) && f > 60) cfg.Set("tv.fps", "auto");
             cfg.Set("tv.fpsV18", "1"); cfg.Salvar();
         }
+        // v21: a taxa aprendida caiu para ~28 Mbps por descartes da tela contados como perda do Wi-Fi: recomeça da medição
+        if (cfg.Get("tv.wifiV21") == "") { cfg.Set("tv.wifiAprendido", ""); cfg.Set("tv.wifiV21", "1"); cfg.Salvar(); }
         // v15: som surround (5.1/7.1) numa TV de 2 canais fica mudo ou baixo (a mistura para estéreo abaixa o volume):
         // volta uma vez para estéreo. Quem tem caixa surround pode escolher de novo nas Configurações
         if (cfg.Get("tv.audioV15") == "" ) { if (cfg.Get("tv.audio") != "") cfg.Set("tv.audio", "stereo"); cfg.Set("tv.audioV15", "1"); cfg.Salvar(); }
@@ -518,10 +520,11 @@ class TelaTV : Casca
                 foreach (var x in new[] { host, lat, dec, fila, rend }) { if (x >= 0) total += x; else temTudo = false; }
                 // qual etapa não entregou os FPS pedidos
                 string gargalo = "";
-                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS pela rede: o gargalo é o Wi-Fi ou o PC Forte (perdidos " + perdidos.ToString("0.0") + "%)";
+                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS: " + (rede >= 1.5 ? "o Wi-Fi perdeu " + rede.ToString("0.0") + "%" : "o PC Forte mandou menos (o jogo ou a área de trabalho estava abaixo de " + pedido + " FPS, ou a rede estava ocupada)");
                 else if (dec >= 0 && dec > 1000.0 / pedido * 0.8) gargalo = "a decodificação leva " + dec.ToString("0.0") + " ms, perto do limite de " + (1000.0 / pedido).ToString("0.0") + " ms por quadro: o gargalo é este PC";
                 else if (fps >= 0 && fps < pedido * 0.95) gargalo = "chegaram " + M(chegou, "0", "") + " FPS mas a tela mostrou " + fps.ToString("0") + ": o gargalo é a renderização/TV deste PC";
-                else if (perdidos >= 1.5) gargalo = "o Wi-Fi perdeu " + perdidos.ToString("0.0") + "% dos quadros (isso pisca a imagem)";
+                else if (ritmo >= 3) gargalo = "este PC descartou " + ritmo.ToString("0") + "% dos quadros ao sincronizar com a tela (V-Sync/ritmo do quadro), não foi o Wi-Fi";
+                else if (rede >= 1.5) gargalo = "o Wi-Fi perdeu " + rede.ToString("0.0") + "% dos quadros (isso pisca a imagem)";
                 bool bom = gargalo == "";
                 if (!bom) s += "  ·  " + gargalo;
                 // histórico detalhado (Configurações > Estatísticas), as 10 últimas
@@ -533,7 +536,8 @@ class TelaTV : Casca
                     " | total " + (temTudo ? total.ToString("0.0") + " ms (soma das etapas medidas)" : "indisponível") +
                     (Medicao != null && (DateTime.Now - Medicao.Quando).TotalHours < 3 ? " | teste de rede: " + Medicao : "") +
                     (bom ? " | OK" : " | " + gargalo);
-                return new[] { s, bom ? "1" : "0", rede >= 0 ? perdidos.ToString(CultureInfo.InvariantCulture) : "-1", linha.Replace("\n", " ").Replace("¦", "|") };
+                // para aprender a taxa do Wi-Fi conta só a perda da rede (o descarte da tela não é culpa do Wi-Fi)
+                return new[] { s, bom ? "1" : "0", rede >= 0 ? rede.ToString(CultureInfo.InvariantCulture) : "-1", linha.Replace("\n", " ").Replace("¦", "|") };
             }
         }
         catch { }
@@ -666,7 +670,9 @@ class TelaTV : Casca
         a.Append(" --display-mode " + G("exibicao", "fullscreen"));
         // V-Sync ligado: imagem sem rasgos na TV. Ritmo do quadro no Wi-Fi: segura um quadro para a imagem
         // andar lisinha mesmo quando o Wi-Fi atrasa um pacote
-        bool vsync = B("vsync", true), ritmo = B("ritmo", p.Wifi);
+        // ritmo do quadro desligado por padrão (v21): medido no PC da TV, ele segurava ~7-10 ms de fila e descartava
+        // até 40% dos quadros que chegaram ("perdidos por jitter") — a tela mostrava 20 de 44 FPS. O Wi-Fi não perdia nada.
+        bool vsync = B("vsync", true), ritmo = B("ritmo2", false);
         bool mouseRemoto = B("mouseRemoto", false), yuv444 = B("yuv444", false);
         // fora de casa = trabalho remoto: imagem suave na internet, mouse de área de trabalho
         // e cores 4:4:4 (texto mais nítido) quando a placa do PC Forte suportar
@@ -674,7 +680,7 @@ class TelaTV : Casca
         // perfil Baixa latência: sem esperar a TV (V-Sync) e sem segurar quadro (ritmo): resposta mais rápida,
         // pode aparecer algum rasgo na imagem. Qualidade máxima: imagem lisa, segura um quadro
         else if (G("perfil", "auto") == "latencia") { vsync = false; ritmo = false; }
-        else if (G("perfil", "auto") == "qualidade") { vsync = true; ritmo = true; }
+        else if (G("perfil", "auto") == "qualidade") { vsync = true; }
         a.Append(vsync ? " --vsync" : " --no-vsync");
         a.Append(vsync && ritmo ? " --frame-pacing" : " --no-frame-pacing");
         a.Append(B("hdr", false) ? " --hdr" : " --no-hdr");
@@ -756,9 +762,9 @@ class TelaTV : Casca
         Combo(lm, "exibicao", new[] { "fullscreen|Tela cheia (Recomendado)", "borderless|Janela sem bordas", "windowed|Janela" }, "fullscreen", 230);
         var l2 = new FlowLayoutPanel { AutoSize = true }; s1.Controls.Add(l2);
         Check(l2, "vsync", "Sincronização vertical", true);
-        Check(l2, "ritmo", "Ritmo do quadro", wifi);
+        Check(l2, "ritmo2", "Ritmo do quadro (segura quadros: mais atraso, pode descartar quadros)", false);
         Check(s1, "hdr", "Habilitar HDR", false);
-        Rotulo(s1, "Sincronização vertical: imagem sem rasgos na TV. Ritmo do quadro: imagem mais lisa no Wi-Fi (o TELAR liga sozinho quando a TV está no Wi-Fi).", 8.5f, Color.FromArgb(190, 190, 190));
+        Rotulo(s1, "Sincronização vertical: imagem sem rasgos na TV. Ritmo do quadro: deixe desligado (ligado ele segura e descarta quadros).", 8.5f, Color.FromArgb(190, 190, 190));
 
         // Estatísticas: o que o receptor mediu de verdade nas últimas transmissões
         var sE = Secao(esq, "Estatísticas das últimas transmissões (medidas neste PC)", largura);
