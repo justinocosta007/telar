@@ -51,6 +51,13 @@ class TelaTV : Casca
         cfg = c;
         // da v9 em diante o automático já é Quad HD 1440p: quem tinha escolhido 1440p à mão volta para o automático
         if (cfg.Get("tv.res") == "1440") { cfg.Set("tv.res", "auto"); cfg.Salvar(); }
+        // v18: no Wi-Fi, FPS escolhido à mão acima de 60 (ex.: 120 com ~40 Mbps) deixa pouco dado por quadro e a imagem
+        // falha/pisca em cena rápida: volta uma vez para o automático, que só usa 120 quando sobra taxa
+        if (cfg.Get("tv.fpsV18") == "")
+        {
+            int f; if (Util.WifiAgora() && int.TryParse(cfg.Get("tv.fps"), out f) && f > 60) cfg.Set("tv.fps", "auto");
+            cfg.Set("tv.fpsV18", "1"); cfg.Salvar();
+        }
         // v15: som surround (5.1/7.1) numa TV de 2 canais fica mudo ou baixo (a mistura para estéreo abaixa o volume):
         // volta uma vez para estéreo. Quem tem caixa surround pode escolher de novo nas Configurações
         if (cfg.Get("tv.audioV15") == "" ) { if (cfg.Get("tv.audio") != "") cfg.Set("tv.audio", "stereo"); cfg.Set("tv.audioV15", "1"); cfg.Salvar(); }
