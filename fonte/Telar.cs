@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 29;
+    public const int Versao = 30;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -1404,6 +1404,11 @@ static class Motor
         // v28: volta ao padrão de 20%. Com 30% o motor tirava mais taxa da imagem (55 Mbps pedidos -> 37,5 para o vídeo, medido 05/12)
         // e as perdas continuaram virando quadro-chave (93 IDR para 91 perdas): as perdas vêm em rajada, maiores que a correção
         A("fec_percentage", "20");
+        // v30: jogo abaixo de 120 (ex.: Forza a 60-70) deixava a imagem borrada a 120 FPS pedidos: o codificador reparte a taxa por
+        // 120 quadros e, com só ~65 chegando, saía metade (medido na TV: 24,5 de 55 Mbps). O motor só repete quadros abaixo da
+        // metade do FPS pedido (padrão 0 = 60). Com 120 ele completa os 120 com quadros repetidos, que quase não gastam taxa,
+        // e a taxa que sobra vai para os quadros de verdade
+        A("minimum_fps_target", "120");
         A("dd_configuration_option", "verify_only"); A("dd_refresh_rate_option", "auto"); A("dd_config_revert_on_disconnect", "enabled");
         A("sunshine_name", "TELAR " + Environment.MachineName);
         A("system_tray", "disabled");
