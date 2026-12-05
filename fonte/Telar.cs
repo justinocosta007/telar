@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 15;
+    public const int Versao = 16;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -862,6 +862,173 @@ static class SaidaSom
     }
 }
 
+// microfone do PC da TV (o do fone ligado lá) chegando no PC Forte: o TELAR da TV grava o microfone padrão do Windows
+// e manda pela rede (UDP 47700, som sem compressão: ~0,8 Mbps); o TELAR do PC Forte toca em
+// "Alto-falantes (Steam Streaming Microphone)", que o Windows entrega como o microfone "Steam Streaming Microphone".
+// No Discord do PC Forte: Microfone = Steam Streaming Microphone.
+static class Microfone
+{
+    public const int Porta = 47700;
+    const int Taxa = 48000, Bloco = 1920; // 20 ms de som mono 16 bits
+    [StructLayout(LayoutKind.Sequential)] struct WaveFormat { public ushort tag, canais; public uint taxa, bytesPorSeg; public ushort alinhamento, bits, extra; }
+    [StructLayout(LayoutKind.Sequential)] struct WaveHdr { public IntPtr dados; public uint tamanho, gravados; public IntPtr usuario; public uint flags, loops; public IntPtr prox, reservado; }
+    [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, uint dev, ref WaveFormat f, IntPtr cb, IntPtr inst, uint flags);
+    [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr h, uint dev, ref WaveFormat f, IntPtr cb, IntPtr inst, uint flags);
+    [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr h, IntPtr hdr, int tam);
+    [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveOutGetNumDevs();
+    [DllImport("winmm.dll")] static extern int waveOutMessage(IntPtr dev, uint msg, IntPtr p1, IntPtr p2);
+    const uint FEITO = 1;
+    static readonly int TamHdr = Marshal.SizeOf(typeof(WaveHdr));
+    static readonly int OffFlags = (int)Marshal.OffsetOf(typeof(WaveHdr), "flags");
+    static readonly int OffGravados = (int)Marshal.OffsetOf(typeof(WaveHdr), "gravados");
+
+    static WaveFormat Formato() { return new WaveFormat { tag = 1, canais = 1, taxa = Taxa, bytesPorSeg = Taxa * 2, alinhamento = 2, bits = 16 }; }
+
+    static IntPtr NovoHdr()
+    {
+        var h = new WaveHdr { dados = Marshal.AllocHGlobal(Bloco), tamanho = Bloco };
+        IntPtr p = Marshal.AllocHGlobal(TamHdr);
+        Marshal.StructureToPtr(h, p, false);
+        return p;
+    }
+    static void LiberarHdr(IntPtr p) { var h = (WaveHdr)Marshal.PtrToStructure(p, typeof(WaveHdr)); Marshal.FreeHGlobal(h.dados); Marshal.FreeHGlobal(p); }
+
+    // ---- PC da TV: grava e envia enquanto 'continuar' for verdadeiro ----
+    public static void Enviar(string ip, Func<bool> continuar)
+    {
+        var t = new Thread(() =>
+        {
+            IntPtr h = IntPtr.Zero; var hdrs = new List<IntPtr>();
+            try
+            {
+                var f = Formato();
+                if (waveInOpen(out h, 0xFFFFFFFF, ref f, IntPtr.Zero, IntPtr.Zero, 0) != 0) { App.Anotar("microfone: não abriu o microfone deste PC"); return; }
+                for (int i = 0; i < 6; i++) { var p = NovoHdr(); hdrs.Add(p); waveInPrepareHeader(h, p, TamHdr); waveInAddBuffer(h, p, TamHdr); }
+                waveInStart(h);
+                using (var udp = new UdpClient())
+                {
+                    udp.Connect(ip, Porta);
+                    var pacote = new byte[4 + Bloco]; pacote[0] = (byte)'T'; pacote[1] = (byte)'M';
+                    ushort seq = 0; int i2 = 0;
+                    while (continuar())
+                    {
+                        IntPtr p = hdrs[i2];
+                        if ((Marshal.ReadInt32(p, OffFlags) & FEITO) == 0) { Thread.Sleep(3); continue; }
+                        int n = Marshal.ReadInt32(p, OffGravados);
+                        var dados = ((WaveHdr)Marshal.PtrToStructure(p, typeof(WaveHdr))).dados;
+                        if (n > 0)
+                        {
+                            pacote[2] = (byte)(seq >> 8); pacote[3] = (byte)seq; seq++;
+                            Marshal.Copy(dados, pacote, 4, n);
+                            try { udp.Send(pacote, 4 + n); } catch { }
+                        }
+                        waveInAddBuffer(h, p, TamHdr);
+                        i2 = (i2 + 1) % hdrs.Count;
+                    }
+                }
+            }
+            catch (Exception e) { App.AnotarErro(e); }
+            finally
+            {
+                if (h != IntPtr.Zero) { waveInReset(h); foreach (var p in hdrs) { waveInUnprepareHeader(h, p, TamHdr); LiberarHdr(p); } waveInClose(h); }
+            }
+        }) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "TELAR microfone" };
+        t.Start();
+    }
+
+    // ---- PC Forte: recebe e toca no "microfone" virtual ----
+    // número do dispositivo de saída antigo (waveOut) que é o Steam Streaming Microphone; -1 se não tem
+    static int SaidaDoMicrofoneVirtual()
+    {
+        var alvo = SaidaSom.Listar().FirstOrDefault(s => s[1].Contains("Steam Streaming Microphone"));
+        if (alvo == null) return -1;
+        for (int i = 0; i < waveOutGetNumDevs(); i++)
+        {
+            IntPtr tam = Marshal.AllocHGlobal(8);
+            try
+            {
+                Marshal.WriteInt64(tam, 0);
+                if (waveOutMessage(new IntPtr(i), 0x812, tam, IntPtr.Zero) != 0) continue; // tamanho do id do aparelho
+                int n = Marshal.ReadInt32(tam); if (n <= 0) continue;
+                IntPtr buf = Marshal.AllocHGlobal(n);
+                try { if (waveOutMessage(new IntPtr(i), 0x811, buf, new IntPtr(n)) == 0 && string.Equals(Marshal.PtrToStringUni(buf), alvo[0], StringComparison.OrdinalIgnoreCase)) return i; }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            finally { Marshal.FreeHGlobal(tam); }
+        }
+        return -1;
+    }
+
+    public static void Receber()
+    {
+        var t = new Thread(() =>
+        {
+            UdpClient udp;
+            try { udp = new UdpClient(Porta); } catch (Exception e) { App.Anotar("microfone: porta " + Porta + " ocupada (" + e.Message + ")"); return; }
+            udp.Client.ReceiveTimeout = 3000;
+            IntPtr h = IntPtr.Zero; var livres = new Queue<IntPtr>(); var tocando = new List<IntPtr>();
+            Action fechar = () =>
+            {
+                if (h == IntPtr.Zero) return;
+                waveOutReset(h);
+                foreach (var p in tocando.Concat(livres)) { waveOutUnprepareHeader(h, p, TamHdr); LiberarHdr(p); }
+                tocando.Clear(); livres.Clear(); waveOutClose(h); h = IntPtr.Zero;
+            };
+            while (true)
+            {
+                byte[] d; IPEndPoint de = null;
+                try { d = udp.Receive(ref de); }
+                catch { fechar(); continue; } // 3 s sem voz: solta o aparelho de som
+                if (d.Length < 6 || d[0] != 'T' || d[1] != 'M' || !Util.Confiavel(de.Address.ToString())) continue;
+                try
+                {
+                    if (h == IntPtr.Zero)
+                    {
+                        int dev = SaidaDoMicrofoneVirtual();
+                        if (dev < 0) { App.Anotar("microfone: não achei o Steam Streaming Microphone"); Thread.Sleep(3000); continue; }
+                        var f = Formato();
+                        if (waveOutOpen(out h, (uint)dev, ref f, IntPtr.Zero, IntPtr.Zero, 0) != 0) { h = IntPtr.Zero; continue; }
+                    }
+                    // devolve os blocos que já tocaram
+                    for (int i = tocando.Count - 1; i >= 0; i--)
+                        if ((Marshal.ReadInt32(tocando[i], OffFlags) & FEITO) != 0) { livres.Enqueue(tocando[i]); tocando.RemoveAt(i); }
+                    // mais de 120 ms na fila: descarta para a voz não ficar atrasada
+                    if (tocando.Count >= 6) continue;
+                    IntPtr p = livres.Count > 0 ? livres.Dequeue() : NovoHdr();
+                    var hdr = (WaveHdr)Marshal.PtrToStructure(p, typeof(WaveHdr));
+                    int n = Math.Min(Bloco, d.Length - 4);
+                    Marshal.Copy(d, 4, hdr.dados, n);
+                    waveOutUnprepareHeader(h, p, TamHdr);
+                    hdr.tamanho = (uint)n; hdr.flags = 0;
+                    Marshal.StructureToPtr(hdr, p, false);
+                    waveOutPrepareHeader(h, p, TamHdr);
+                    waveOutWrite(h, p, TamHdr);
+                    tocando.Add(p);
+                }
+                catch (Exception e) { App.AnotarErro(e); fechar(); }
+            }
+        }) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "TELAR microfone recebe" };
+        t.Start();
+    }
+
+    // regra do firewall do PC Forte (só rede de casa e Tailscale); precisa de administrador
+    public static void LiberarFirewall()
+    {
+        Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Microfone\"", 20000);
+        Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Microfone\" dir=in action=allow protocol=udp localport=" + Porta + " remoteip=localsubnet,100.64.0.0/10 enable=yes", 20000);
+    }
+}
+
 static class Receptor
 {
     static ProcessStartInfo Info(string args, bool oculto)
@@ -1010,7 +1177,8 @@ static class Motor
             Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
             Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=tcp program=" + fw + " enable=yes", 20000);
             Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=udp program=" + fw + " enable=yes", 20000);
-            resumo.Add("Firewall liberado para o motor");
+            Microfone.LiberarFirewall();
+            resumo.Add("Firewall liberado para o motor e o microfone");
 
             // driver de controle virtual (Xbox/PS) para os controles ligados no PC da TV
             string driver = Path.Combine(Path.GetDirectoryName(App.MotorDir), "drivers", "ViGEmBus.exe");
@@ -1506,6 +1674,8 @@ class TelaForte : Casca
         relogioStatus.Tick += delegate { if (Visible) Atualizar(); };
         // com a TV (ou um PC de fora) conectada, este PC não entra em suspensão nem apaga a tela;
         // quando desconecta, o Windows volta a suspender normalmente
+        // microfone do fone ligado no PC da TV: chega aqui como "Steam Streaming Microphone"
+        Microfone.Receber();
         var acordado = new System.Windows.Forms.Timer { Interval = 20000 };
         acordado.Tick += delegate { Motor.ManterAcordado(Motor.AlguemConectadoAgora()); };
         acordado.Start();
@@ -1896,6 +2066,8 @@ static class MonitorVirtual
 
     public static int InstalarComoAdmin()
     {
+        // o mesmo "Sim" do Windows também libera o microfone do PC da TV no firewall
+        try { Microfone.LiberarFirewall(); } catch { }
         string r = InstalarAdmin();
         try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "telar-tela.txt"), r); } catch { }
         // o monitor virtual acabou de aparecer ligado: se o monitor de verdade está ligado, tira o virtual da área de trabalho

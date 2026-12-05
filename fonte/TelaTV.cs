@@ -416,6 +416,13 @@ class TelaTV : Casca
             jogo.EnableRaisingEvents = true;
             // o receptor mais rápido que o normal; o TELAR minimizado e parado até o jogo fechar
             try { jogo.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
+            // microfone deste PC (o do fone) vai para o PC Forte enquanto a transmissão estiver aberta
+            // só em casa: no acesso a PC de outra pessoa (Tailscale) o microfone não sai daqui
+            if (B("microfone", true) && !plano.Fora)
+            {
+                var receptor = jogo;
+                Microfone.Enviar(pc.Ip, () => { try { return !receptor.HasExited; } catch { return false; } });
+            }
             DateTime desde = inicioJogo;
             jogo.Exited += delegate
             {
@@ -691,6 +698,7 @@ class TelaTV : Casca
         var la = new FlowLayoutPanel { AutoSize = true }; s2.Controls.Add(la);
         Combo(la, "audio", new[] { "stereo|Estéreo", "5.1-surround|Surround 5.1", "7.1-surround|Surround 7.1" }, "stereo", 200);
         Check(s2, "silenciarHost2", "Silenciar o PC Forte durante o streaming (jogo que já estava aberto pode ficar sem som na TV)", false);
+        Check(s2, "microfone", "Enviar o microfone deste PC (fone) para o PC Forte. No Discord de lá, escolha o microfone \"Steam Streaming Microphone\"", true);
         Check(s2, "mudoSemFoco", "Silenciar o áudio quando o TELAR não é a janela ativa", false);
 
         // Host
