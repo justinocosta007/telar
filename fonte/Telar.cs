@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 27;
+    public const int Versao = 28;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -1401,8 +1401,9 @@ static class Motor
         else { A("encoder", "quicksync"); A("qsv_preset", "veryfast"); }
         // durante a transmissão a tela do PC Forte acompanha o FPS da TV (ex.: 144 Hz vira 120 Hz): os quadros saem
         // em ritmo certinho, sem tremidas; quando a TV desconecta a tela volta ao normal
-        // v26: mais correção de erros (padrão 20%): perdas soltas no Wi-Fi se recuperam sem pedir quadro-chave (IDR) e sem travar a imagem
-        A("fec_percentage", "30");
+        // v28: volta ao padrão de 20%. Com 30% o motor tirava mais taxa da imagem (55 Mbps pedidos -> 37,5 para o vídeo, medido 05/12)
+        // e as perdas continuaram virando quadro-chave (93 IDR para 91 perdas): as perdas vêm em rajada, maiores que a correção
+        A("fec_percentage", "20");
         A("dd_configuration_option", "verify_only"); A("dd_refresh_rate_option", "auto"); A("dd_config_revert_on_disconnect", "enabled");
         A("sunshine_name", "TELAR " + Environment.MachineName);
         A("system_tray", "disabled");
@@ -1419,7 +1420,8 @@ static class Motor
         var atual = js.Deserialize<Dictionary<string, object>>(Api("GET", null, "/api/config"));
         foreach (var k in new[] { "status", "platform", "version" }) atual.Remove(k);
         var falta = AjustesDesejados(Placas()).Where(p => !atual.ContainsKey(p.Key) || Convert.ToString(atual[p.Key]) != p.Value).ToList();
-        if (falta.Count == 0 || AlguemConectouDesdeQueLigou()) return null;
+        // v28: aplica assim que ninguém estiver transmitindo (antes esperava o PC reiniciar, e o ajuste da v26 ficou horas sem valer)
+        if (falta.Count == 0 || AlguemConectadoAgora()) return null;
         foreach (var p in falta) atual[p.Key] = p.Value;
         if (!Api("POST", js.Serialize(atual), "/api/config").Replace(" ", "").Contains("\"status\":true")) return null;
         try { Api("POST", "{}", "/api/restart"); } catch { } // o motor fecha a conexão ao reiniciar
