@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 24;
+    public const int Versao = 25;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -1069,11 +1069,14 @@ static class TesteRede
     const int Tam = 1200;
     public class Resultado { public double Mbps, Perda, JitterMs; public DateTime Quando; public string Ip; public override string ToString() { return Mbps.ToString("0") + " Mbps entregues, perda " + Perda.ToString("0.0") + "%, jitter " + JitterMs.ToString("0.0") + " ms"; } }
     static DateTime ultimo = DateTime.MinValue;
+    // v25: o PC da TV mede o Wi-Fi logo antes de abrir o jogo: serve de aviso de que alguém vai usar o PC Forte
+    public static DateTime UltimoPedido = DateTime.MinValue;
 
     // PC Forte: TQ + id(2) + Mbps(2) + ms(2)
     // responde pelo mesmo socket da porta 47700: o firewall do PC da TV só deixa entrar a resposta vinda da porta que ele chamou
     public static void Responder(byte[] d, IPEndPoint para, UdpClient u)
     {
+        UltimoPedido = DateTime.Now;
         lock (typeof(TesteRede)) { if ((DateTime.Now - ultimo).TotalSeconds < 2) return; ultimo = DateTime.Now; }
         int mbps = Math.Min(300, (d[4] << 8) | d[5]), ms = Math.Min(2000, (d[6] << 8) | d[7]);
         byte id0 = d[2], id1 = d[3];
@@ -2303,19 +2306,60 @@ static class MonitorVirtual
             int r = SetDisplayConfig((uint)ficam.Count, ficam.ToArray(), nm, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
             Mudou(false, r);
         }
-        else if (!fisicaAtiva && !virtualAtivo && virtualLivre >= 0)
+        else if (virtualAtivo && !fisicaAtiva && fisicaLigada)
         {
-            // nenhuma tela ligada (monitor desligado no botão): liga o monitor virtual para a TV continuar recebendo imagem
+            // v25: monitor de verdade ligado mas apagado no Windows (ex.: o PC iniciou só com o virtual): devolve a imagem a ele.
+            // Gravar no Windows faz a próxima inicialização já começar no monitor de verdade
+            int r = -1;
+            for (int i = 0; i < np && r != 0; i++)
+            {
+                if (Virtual(paths[i]) || paths[i].targetAvailable == 0) continue;
+                var p = paths[i];
+                p.flags = 1; p.sourceModeIdx = 0xFFFFFFFF; p.targetModeIdx = 0xFFFFFFFF;
+                r = SetDisplayConfig(1, new[] { p }, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            }
+            // se não deu, estende (as duas ligadas) e na próxima volta o virtual sai pelo caso de cima
+            if (r != 0) r = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            Mudou(false, r);
+        }
+        else if (!fisicaAtiva && !virtualAtivo && virtualLivre >= 0 && EmUso())
+        {
+            // nenhuma tela ligada (monitor desligado no botão): liga o monitor virtual para a TV continuar recebendo imagem.
+            // v25: não grava no Windows, para o PC não iniciar só com o monitor virtual (tela preta no monitor ao ligar)
             var p = paths[virtualLivre];
             p.flags = 1; p.sourceModeIdx = 0xFFFFFFFF; p.targetModeIdx = 0xFFFFFFFF;
-            int r = SetDisplayConfig(1, new[] { p }, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            int r = SetDisplayConfig(1, new[] { p }, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES);
             if (r != 0) r = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
             Mudou(true, r);
         }
         else ultimoVirtual = virtualAtivo;
         // o Windows liga o monitor virtual a 60 Hz: o motor captura a 60 e a TV nunca recebe 120 FPS (medido: 60-86 FPS).
         // Deixa na maior taxa que ele oferece em 2560x1440 (120 Hz)
-        if (virtualAtivo || (!fisicaAtiva && virtualLivre >= 0)) Tela.MaiorHzNoMonitorVirtual();
+        if (virtualAtivo || (!fisicaAtiva && virtualLivre >= 0 && ultimoVirtual == true)) Tela.MaiorHzNoMonitorVirtual();
+    }
+
+    // v25: o monitor virtual só entra com o PC Forte em uso pela TV: transmissão rolando, o PC da TV acabou de medir o Wi-Fi
+    // para abrir o jogo, ou o motor acabou de receber um pedido de jogo (ele testa o codificador a cada pedido)
+    static bool EmUso()
+    {
+        if ((DateTime.Now - TesteRede.UltimoPedido).TotalSeconds < 120) return true;
+        try
+        {
+            string txt;
+            using (var fs = new FileStream(Path.Combine(App.MotorDir, "config", "sunshine.log"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (fs.Length > 4000000) fs.Seek(-4000000, SeekOrigin.End);
+                using (var r = new StreamReader(fs)) txt = r.ReadToEnd();
+            }
+            if (txt.LastIndexOf("CLIENT CONNECTED") > txt.LastIndexOf("CLIENT DISCONNECTED")) return true;
+            int i = txt.LastIndexOf("Testing for available encoders");
+            if (i < 0) return false;
+            int a = txt.LastIndexOf('[', i);
+            DateTime quando;
+            return a >= 0 && i - a < 40 && DateTime.TryParseExact(txt.Substring(a + 1, 19), "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out quando)
+                && (DateTime.Now - quando).TotalSeconds < 120;
+        }
+        catch { return false; }
     }
 
     static void Mudou(bool virt, int r)
