@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 21;
+    public const int Versao = 22;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -1189,6 +1189,39 @@ static class Tela
             if (dm.dmPelsWidth == atual[0] && dm.dmPelsHeight == atual[1] && dm.dmDisplayFrequency > max && dm.dmDisplayFrequency <= 240) max = dm.dmDisplayFrequency;
         return max;
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID, DeviceKey; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr lParam);
+
+    // monitor virtual ligado abaixo da maior taxa que oferece na resolução atual? sobe (ex.: 60 -> 120 Hz). Devolve o Hz final, ou 0
+    public static int MaiorHzNoMonitorVirtual()
+    {
+        try
+        {
+            var dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            for (int i = 0; EnumDisplayDevices(null, i, ref dd, 0); i++, dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)))
+            {
+                if ((dd.StateFlags & 1) == 0 || dd.DeviceString == null || !dd.DeviceString.Contains("Virtual Display")) continue;
+                var atual = new DEVMODE(); atual.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                if (!EnumDisplaySettings(dd.DeviceName, -1, ref atual)) return 0;
+                int melhor = atual.dmDisplayFrequency; var alvo = atual;
+                var dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                for (int m = 0; m < 2000 && EnumDisplaySettings(dd.DeviceName, m, ref dm); m++)
+                    if (dm.dmPelsWidth == atual.dmPelsWidth && dm.dmPelsHeight == atual.dmPelsHeight && dm.dmDisplayFrequency > melhor && dm.dmDisplayFrequency <= 144)
+                    { melhor = dm.dmDisplayFrequency; alvo = dm; }
+                if (melhor == atual.dmDisplayFrequency) return melhor;
+                alvo.dmFields = 0x80000 | 0x400000 | 0x100000; // largura, altura, frequência
+                alvo.dmFields |= 0x40000;
+                int r = ChangeDisplaySettingsEx(dd.DeviceName, ref alvo, IntPtr.Zero, 0x1 /* CDS_UPDATEREGISTRY */, IntPtr.Zero);
+                App.Anotar("monitor virtual: " + atual.dmDisplayFrequency + " Hz -> " + melhor + " Hz" + (r == 0 ? "" : " (falhou: " + r + ")"));
+                return r == 0 ? melhor : atual.dmDisplayFrequency;
+            }
+        }
+        catch (Exception e) { App.AnotarErro(e); }
+        return 0;
+    }
 }
 
 // ---------------- motor (Sunshine no PC Forte) ----------------
@@ -2265,6 +2298,9 @@ static class MonitorVirtual
             Mudou(true, r);
         }
         else ultimoVirtual = virtualAtivo;
+        // o Windows liga o monitor virtual a 60 Hz: o motor captura a 60 e a TV nunca recebe 120 FPS (medido: 60-86 FPS).
+        // Deixa na maior taxa que ele oferece em 2560x1440 (120 Hz)
+        if (virtualAtivo || (!fisicaAtiva && virtualLivre >= 0)) Tela.MaiorHzNoMonitorVirtual();
     }
 
     static void Mudou(bool virt, int r)

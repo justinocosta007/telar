@@ -520,7 +520,7 @@ class TelaTV : Casca
                 foreach (var x in new[] { host, lat, dec, fila, rend }) { if (x >= 0) total += x; else temTudo = false; }
                 // qual etapa não entregou os FPS pedidos
                 string gargalo = "";
-                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS: " + (rede >= 1.5 ? "o Wi-Fi perdeu " + rede.ToString("0.0") + "%" : "o PC Forte mandou menos (o jogo ou a área de trabalho estava abaixo de " + pedido + " FPS, ou a rede estava ocupada)");
+                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS: " + (rede >= 1.5 && chegou * (1 + rede / 100) >= pedido * 0.9 ? "o Wi-Fi perdeu " + rede.ToString("0.0") + "%" : "o PC Forte mandou menos (o jogo ou a área de trabalho estava abaixo de " + pedido + " FPS, ou a rede estava ocupada)");
                 else if (dec >= 0 && dec > 1000.0 / pedido * 0.8) gargalo = "a decodificação leva " + dec.ToString("0.0") + " ms, perto do limite de " + (1000.0 / pedido).ToString("0.0") + " ms por quadro: o gargalo é este PC";
                 else if (fps >= 0 && fps < pedido * 0.95) gargalo = "chegaram " + M(chegou, "0", "") + " FPS mas a tela mostrou " + fps.ToString("0") + ": o gargalo é a renderização/TV deste PC";
                 else if (ritmo >= 3) gargalo = "este PC descartou " + ritmo.ToString("0") + "% dos quadros ao sincronizar com a tela (V-Sync/ritmo do quadro), não foi o Wi-Fi";
