@@ -520,7 +520,9 @@ class TelaTV : Casca
                 foreach (var x in new[] { host, lat, dec, fila, rend }) { if (x >= 0) total += x; else temTudo = false; }
                 // qual etapa não entregou os FPS pedidos
                 string gargalo = "";
-                if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS: " + (rede >= 1.5 && chegou * (1 + rede / 100) >= pedido * 0.9 ? "o Wi-Fi perdeu " + rede.ToString("0.0") + "%" : "o PC Forte mandou menos (o jogo ou a área de trabalho estava abaixo de " + pedido + " FPS, ou a rede estava ocupada)");
+                // primeiro o descarte na tela (era o maior problema medido), depois o que chegou
+                if (ritmo >= 3) gargalo = "a TV mostrou " + M(fps, "0", "") + " de " + M(chegou, "0", "") + " FPS que chegaram: este PC descartou " + ritmo.ToString("0") + "% ao sincronizar com a tela (desligue a V-Sync), não foi o Wi-Fi";
+                else if (chegou >= 0 && chegou < pedido * 0.95) gargalo = "chegaram só " + chegou.ToString("0") + " FPS: " + (rede >= 1.5 && chegou * (1 + rede / 100) >= pedido * 0.9 ? "o Wi-Fi perdeu " + rede.ToString("0.0") + "%" : "o PC Forte mandou menos (o jogo ou a área de trabalho estava abaixo de " + pedido + " FPS, ou a rede estava ocupada)");
                 else if (dec >= 0 && dec > 1000.0 / pedido * 0.8) gargalo = "a decodificação leva " + dec.ToString("0.0") + " ms, perto do limite de " + (1000.0 / pedido).ToString("0.0") + " ms por quadro: o gargalo é este PC";
                 else if (fps >= 0 && fps < pedido * 0.95) gargalo = "chegaram " + M(chegou, "0", "") + " FPS mas a tela mostrou " + fps.ToString("0") + ": o gargalo é a renderização/TV deste PC";
                 else if (ritmo >= 3) gargalo = "este PC descartou " + ritmo.ToString("0") + "% dos quadros ao sincronizar com a tela (V-Sync/ritmo do quadro), não foi o Wi-Fi";
@@ -612,7 +614,8 @@ class TelaTV : Casca
             wifiKbps = Math.Max(15000, Math.Min(110000, wifiKbps)) / 1000 * 1000;
             // 1440p a 120 FPS nítido pede ~60 Mbps (0,5 Mbit por quadro em HEVC). Abaixo disso a imagem borra e pisca:
             // o automático usa 60 FPS e diz qual é o gargalo. Baixa latência mantém 120 mesmo assim.
-            double minimo120 = p.Altura >= 2160 ? 110000 : p.Altura >= 1440 ? 60000 : 35000;
+            // medido no PC da TV: 1440p 120 FPS a 50 Mbps chegou com 118,6 FPS e 0,44% de perda: 40 Mbps já bastam
+            double minimo120 = p.Altura >= 2160 ? 90000 : p.Altura >= 1440 ? 40000 : 25000;
             if (p.Fps > 60 && wifiKbps < minimo120 && fps == "auto" && perfil != "latencia")
             {
                 p.Fps = 60;
@@ -672,7 +675,9 @@ class TelaTV : Casca
         // andar lisinha mesmo quando o Wi-Fi atrasa um pacote
         // ritmo do quadro desligado por padrão (v21): medido no PC da TV, ele segurava ~7-10 ms de fila e descartava
         // até 40% dos quadros que chegaram ("perdidos por jitter") — a tela mostrava 20 de 44 FPS. O Wi-Fi não perdia nada.
-        bool vsync = B("vsync", true), ritmo = B("ritmo2", false);
+        // V-Sync desligada por padrão (v24), medido no PC da TV (RX 580, TV 120 Hz): com V-Sync, 60 FPS numa TV de 120 Hz
+        // mostravam só ~20 FPS (39% descartados) e a fila era de 6-9 ms; sem V-Sync tudo que chega aparece e a fila é ~0 ms
+        bool vsync = B("vsync2", false), ritmo = B("ritmo2", false);
         bool mouseRemoto = B("mouseRemoto", false), yuv444 = B("yuv444", false);
         // fora de casa = trabalho remoto: imagem suave na internet, mouse de área de trabalho
         // e cores 4:4:4 (texto mais nítido) quando a placa do PC Forte suportar
@@ -681,6 +686,8 @@ class TelaTV : Casca
         // pode aparecer algum rasgo na imagem. Qualidade máxima: imagem lisa, segura um quadro
         else if (G("perfil", "auto") == "latencia") { vsync = false; ritmo = false; }
         else if (G("perfil", "auto") == "qualidade") { vsync = true; }
+        // nunca V-Sync com o FPS abaixo dos Hz da tela (ex.: 60 numa TV de 120 Hz): é o que derrubava para 20 FPS
+        if (vsync && p.Fps < Tela.MaxHz() - 1) vsync = false;
         a.Append(vsync ? " --vsync" : " --no-vsync");
         a.Append(vsync && ritmo ? " --frame-pacing" : " --no-frame-pacing");
         a.Append(B("hdr", false) ? " --hdr" : " --no-hdr");
@@ -761,7 +768,7 @@ class TelaTV : Casca
         var lm = new FlowLayoutPanel { AutoSize = true }; s1.Controls.Add(lm);
         Combo(lm, "exibicao", new[] { "fullscreen|Tela cheia (Recomendado)", "borderless|Janela sem bordas", "windowed|Janela" }, "fullscreen", 230);
         var l2 = new FlowLayoutPanel { AutoSize = true }; s1.Controls.Add(l2);
-        Check(l2, "vsync", "Sincronização vertical", true);
+        Check(l2, "vsync2", "Sincronização vertical (V-Sync: tira rasgos, mas nesta TV descartava quadros e somava atraso)", false);
         Check(l2, "ritmo2", "Ritmo do quadro (segura quadros: mais atraso, pode descartar quadros)", false);
         Check(s1, "hdr", "Habilitar HDR", false);
         Rotulo(s1, "Sincronização vertical: imagem sem rasgos na TV. Ritmo do quadro: deixe desligado (ligado ele segura e descarta quadros).", 8.5f, Color.FromArgb(190, 190, 190));
