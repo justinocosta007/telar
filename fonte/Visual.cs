@@ -163,7 +163,29 @@ class Casca : Form
         try { logo.Image = Icon.ExtractAssociatedIcon(Application.ExecutablePath).ToBitmap(); } catch { }
         topo.Controls.Add(logo);
         topo.Controls.Add(new Label { Text = "TELAR", Font = new Font("Segoe UI Semibold", 10f), ForeColor = Cores.Texto, AutoSize = true, Location = new Point(34, 8) });
-        topo.Controls.Add(new Label { Text = "v" + App.Versao, Font = new Font("Segoe UI", 8.5f), ForeColor = Cores.Apagado, AutoSize = true, Location = new Point(84, 10) });
+        topo.Controls.Add(new Label { Text = "versão " + App.Versao, Font = new Font("Segoe UI", 8.5f), ForeColor = Cores.Apagado, AutoSize = true, Location = new Point(84, 10) });
+        // botão de atualização: procura versão nova no site e, se tiver, baixa e reabre o TELAR já atualizado
+        var bAtualizar = new Label { Text = "⟳ Procurar atualização", Font = new Font("Segoe UI", 8.5f), ForeColor = Cores.Laranja, AutoSize = true, Location = new Point(150, 10), Cursor = Cursors.Hand };
+        bAtualizar.Click += delegate
+        {
+            bAtualizar.Text = "Procurando..."; bAtualizar.Enabled = false;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int site = Atualizacao.VersaoNoSite();
+                bool baixou = site > App.Versao && Atualizacao.Verificar(Environment.GetCommandLineArgs().Skip(1).Where(x => x != "--atualizado").Concat(new[] { "--atualizado" }).ToArray());
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (baixou) { Application.Exit(); return; } // a versão nova já abriu
+                        bAtualizar.Enabled = true;
+                        bAtualizar.Text = site < 0 ? "Sem internet para procurar · tentar de novo" : site <= App.Versao ? "✓ Você está na versão mais nova (" + App.Versao + ")" : "Não consegui baixar a versão " + site + " · tentar de novo";
+                    }));
+                }
+                catch { }
+            });
+        };
+        topo.Controls.Add(bAtualizar);
 
         // barra de endereço: bolinha de status, campo, seta e menu
         barra = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Cores.Endereco, Padding = new Padding(8, 5, 6, 5) };

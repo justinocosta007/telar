@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 22;
+    public const int Versao = 23;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -82,6 +82,9 @@ static class App
             // só um TELAR do PC Forte por vez (ele abre sozinho quando o Windows liga e fica perto do relógio);
             // abrir de novo pelo atalho só traz a janela que já está aberta
             bool nova; var unica = new Mutex(true, "TELAR-PC-Forte-Janela", out nova);
+            // aberto pelo botão "Procurar atualização": a versão antiga ainda está fechando, espera ela soltar
+            if (!nova && args.Contains("--atualizado"))
+                try { nova = unica.WaitOne(20000); } catch (AbandonedMutexException) { nova = true; }
             if (!nova)
             {
                 if (!args.Contains("--minimizado"))
@@ -238,6 +241,18 @@ static class Atualizacao
     class Cliente : WebClient
     {
         protected override WebRequest GetWebRequest(Uri u) { var r = base.GetWebRequest(u); r.Timeout = 15000; return r; }
+    }
+
+    // versão publicada no site agora; -1 sem internet
+    public static int VersaoNoSite()
+    {
+        try
+        {
+            var wc = new Cliente(); wc.Headers[HttpRequestHeader.CacheControl] = "no-cache";
+            var mv = System.Text.RegularExpressions.Regex.Match(wc.DownloadString(App.SiteUrl + "version.json?t=" + DateTime.UtcNow.Ticks), "\"version\"\\s*:\\s*(\\d+)");
+            return mv.Success ? int.Parse(mv.Groups[1].Value) : -1;
+        }
+        catch { return -1; }
     }
 
     // version.json: {"version": 2, "exe": "telar.exe"}
