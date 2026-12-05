@@ -51,6 +51,9 @@ class TelaTV : Casca
         cfg = c;
         // da v9 em diante o automático já é Quad HD 1440p: quem tinha escolhido 1440p à mão volta para o automático
         if (cfg.Get("tv.res") == "1440") { cfg.Set("tv.res", "auto"); cfg.Salvar(); }
+        // v15: som surround (5.1/7.1) numa TV de 2 canais fica mudo ou baixo (a mistura para estéreo abaixa o volume):
+        // volta uma vez para estéreo. Quem tem caixa surround pode escolher de novo nas Configurações
+        if (cfg.Get("tv.audioV15") == "" ) { if (cfg.Get("tv.audio") != "") cfg.Set("tv.audio", "stereo"); cfg.Set("tv.audioV15", "1"); cfg.Salvar(); }
         string ip = Util.IpLocal();
         Heroi("Este dispositivo", ip == "" ? "sem rede" : ip);
         BotaoHeroi("", "Como usar").Click += delegate { Ajuda(); };
@@ -143,6 +146,20 @@ class TelaTV : Casca
     {
         var m = new ContextMenuStrip();
         if (Jogando) m.Items.Add("Desconectar do PC Forte (fecha a transmissão)", null, delegate { Desconectar(); });
+        // saída de som: TV ou fone ligado neste PC (o som do PC Forte toca onde estiver marcado)
+        var som = new ToolStripMenuItem("Saída de som (TV ou fone)");
+        foreach (var s in SaidaSom.Listar())
+        {
+            string id = s[0], nome = s[1];
+            var it = new ToolStripMenuItem(nome) { Checked = s[2] == "1" };
+            it.Click += delegate
+            {
+                bool ok = SaidaSom.Usar(id);
+                Aviso(ok ? "Som agora em: " + nome + (Jogando ? ". Se não mudar na hora, saia (Ctrl+Alt+Shift+Q) e entre de novo." : ".") : "Não consegui trocar a saída de som.", ok ? Cores.Verde : Cores.Vermelho);
+            };
+            som.DropDownItems.Add(it);
+        }
+        if (som.DropDownItems.Count > 0) m.Items.Add(som);
         m.Items.Add("Configurações", null, delegate { MostrarConfig(); });
         m.Items.Add("Adicionar PC pelo endereço...", null, delegate { AdicionarManual(); });
         m.Items.Add("Convidar o PC de outra cidade (código)...", null, delegate

@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 14;
+    public const int Versao = 15;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -800,6 +800,68 @@ class JanelaTailscale : Form
 
 // receptor do PC da TV: sempre aberto a partir da própria pasta, senão ele não entra no modo portátil
 // (o portable.dat é procurado na pasta atual) e passa a guardar tudo no registro do Windows
+// saídas de som deste PC (TV pelo HDMI, fone, caixa): lista e troca a saída padrão do Windows,
+// que é onde o receptor toca o som do PC Forte
+static class SaidaSom
+{
+    [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid fmtid; public int pid; }
+    [StructLayout(LayoutKind.Explicit)] struct PropVar { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; [FieldOffset(16)] public IntPtr p2; }
+    [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore { int GetCount(out int c); int GetAt(int i, out PropKey k); int GetValue(ref PropKey k, out PropVar v); }
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice { int Activate(ref Guid id, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); int OpenPropertyStore(int acesso, out IPropertyStore ps); int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id); int GetState(out int s); }
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection { int GetCount(out int n); int Item(int i, out IMMDevice d); }
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator { int EnumAudioEndpoints(int fluxo, int estado, out IMMDeviceCollection c); int GetDefaultAudioEndpoint(int fluxo, int papel, out IMMDevice d); }
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+    [Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        int GetMixFormat(); int GetDeviceFormat(); int ResetDeviceFormat(); int SetDeviceFormat(); int GetProcessingPeriod(); int SetProcessingPeriod();
+        int GetShareMode(); int SetShareMode(); int GetPropertyValue(); int SetPropertyValue();
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int papel);
+    }
+    [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PolicyConfigClient { }
+
+    // { id, nome, "1" se é a saída padrão agora }
+    public static List<string[]> Listar()
+    {
+        var r = new List<string[]>();
+        try
+        {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            string padrao = ""; IMMDevice dp;
+            if (en.GetDefaultAudioEndpoint(0, 1, out dp) == 0) dp.GetId(out padrao);
+            IMMDeviceCollection col; en.EnumAudioEndpoints(0, 1, out col);
+            int n; col.GetCount(out n);
+            var chave = new PropKey { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+            for (int i = 0; i < n; i++)
+            {
+                IMMDevice d; col.Item(i, out d);
+                string id; d.GetId(out id);
+                IPropertyStore ps; d.OpenPropertyStore(0, out ps);
+                PropVar v; ps.GetValue(ref chave, out v);
+                string nome = v.vt == 31 ? Marshal.PtrToStringUni(v.p) : id;
+                r.Add(new[] { id, nome, id == padrao ? "1" : "0" });
+            }
+        }
+        catch (Exception e) { App.AnotarErro(e); }
+        return r;
+    }
+
+    public static bool Usar(string id)
+    {
+        try
+        {
+            var pc = (IPolicyConfig)new PolicyConfigClient();
+            for (int papel = 0; papel < 3; papel++) pc.SetDefaultEndpoint(id, papel);
+            return true;
+        }
+        catch (Exception e) { App.AnotarErro(e); return false; }
+    }
+}
+
 static class Receptor
 {
     static ProcessStartInfo Info(string args, bool oculto)
@@ -1053,6 +1115,23 @@ static class Motor
                 return r.ReadToEnd().Contains("CLIENT CONNECTED");
         }
         catch { return true; } // na dúvida, não mexe
+    }
+
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint esFlags);
+    // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED enquanto alguém assiste; só ES_CONTINUOUS libera
+    public static void ManterAcordado(bool sim) { SetThreadExecutionState(sim ? 0x80000003u : 0x80000000u); }
+
+    // tem alguém transmitindo agora? (a última entrada/saída no registro do motor é uma entrada)
+    public static bool AlguemConectadoAgora()
+    {
+        try
+        {
+            string txt;
+            using (var fs = new FileStream(Path.Combine(App.MotorDir, "config", "sunshine.log"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var r = new StreamReader(fs)) txt = r.ReadToEnd();
+            return txt.LastIndexOf("CLIENT CONNECTED") > txt.LastIndexOf("CLIENT DISCONNECTED");
+        }
+        catch { return false; }
     }
 
     // encerra a transmissão que estiver rolando agora (o PC da TV continua conectado e pode jogar de novo depois)
@@ -1425,6 +1504,12 @@ class TelaForte : Casca
         FormClosed += delegate { vigia.Stop(); relogioStatus.Stop(); bandeja.Visible = false; bandeja.Dispose(); };
         vigia.Tick += delegate { Vigiar(); };
         relogioStatus.Tick += delegate { if (Visible) Atualizar(); };
+        // com a TV (ou um PC de fora) conectada, este PC não entra em suspensão nem apaga a tela;
+        // quando desconecta, o Windows volta a suspender normalmente
+        var acordado = new System.Windows.Forms.Timer { Interval = 20000 };
+        acordado.Tick += delegate { Motor.ManterAcordado(Motor.AlguemConectadoAgora()); };
+        acordado.Start();
+        FormClosed += delegate { acordado.Stop(); Motor.ManterAcordado(false); };
 
         // começa logo que o programa roda, com a janela aberta ou escondida
         var inicio = new System.Windows.Forms.Timer { Interval = 300 };
