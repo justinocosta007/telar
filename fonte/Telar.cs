@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 25;
+    public const int Versao = 26;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -1401,6 +1401,8 @@ static class Motor
         else { A("encoder", "quicksync"); A("qsv_preset", "veryfast"); }
         // durante a transmissão a tela do PC Forte acompanha o FPS da TV (ex.: 144 Hz vira 120 Hz): os quadros saem
         // em ritmo certinho, sem tremidas; quando a TV desconecta a tela volta ao normal
+        // v26: mais correção de erros (padrão 20%): perdas soltas no Wi-Fi se recuperam sem pedir quadro-chave (IDR) e sem travar a imagem
+        A("fec_percentage", "30");
         A("dd_configuration_option", "verify_only"); A("dd_refresh_rate_option", "auto"); A("dd_config_revert_on_disconnect", "enabled");
         A("sunshine_name", "TELAR " + Environment.MachineName);
         A("system_tray", "disabled");

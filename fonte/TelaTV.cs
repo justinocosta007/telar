@@ -624,7 +624,8 @@ class TelaTV : Casca
             }
             else
             {
-                auto = Math.Min(wifiKbps, p.Fps > 60 ? 100000 : 60000);
+                // v26: medido no Forza: a 68 Mbps o Wi-Fi perdeu pacotes em rajada (1,35%, 340 IDR); a 50 Mbps, 0,3-0,75% sem rajada
+                auto = Math.Min(wifiKbps, p.Fps > 60 ? 55000 : 60000);
                 p.Aviso = "Wi-Fi " + origem;
             }
         }
