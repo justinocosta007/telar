@@ -25,7 +25,7 @@ using System.Windows.Forms;
 
 static class App
 {
-    public const int Versao = 16;
+    public const int Versao = 17;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -2043,6 +2043,18 @@ static class MonitorVirtual
             using (var k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver"))
                 k.SetValue("VDDPATH", Dir);
             if (Instalada()) return "Monitor virtual já instalado";
+            // apaga o aparelho quebrado da v13-v16 (id gravado letra por letra, sem driver)
+            try
+            {
+                using (var q = new ManagementObjectSearcher("SELECT DeviceID, HardwareID FROM Win32_PnPEntity WHERE DeviceID LIKE 'ROOT\\\\DISPLAY\\\\%'"))
+                    foreach (ManagementObject o in q.Get())
+                    {
+                        var ids = o["HardwareID"] as string[];
+                        if (ids != null && ids.Length > 1 && ids[0].Length == 1)
+                            Util.RodarCodigo("pnputil", "/remove-device \"" + o["DeviceID"] + "\"", 30000);
+                    }
+            }
+            catch { }
 
             var cls = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
             IntPtr set = SetupDiCreateDeviceInfoList(ref cls, IntPtr.Zero);
@@ -2235,7 +2247,8 @@ static class MonitorVirtual
     [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref ADAPTER_NAME r);
     [DllImport("setupapi.dll", SetLastError = true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid classGuid, IntPtr hwnd);
     [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SetupDiCreateDeviceInfo(IntPtr set, string name, ref Guid classGuid, string desc, IntPtr hwnd, int flags, ref SP_DEVINFO_DATA d);
-    [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiSetDeviceRegistryProperty(IntPtr set, ref SP_DEVINFO_DATA d, int prop, byte[] buf, int size);
+    // versão W (Unicode): a versão A gravava o id letra por letra ("R","o","o","t"...) e o driver não achava o aparelho
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "SetupDiSetDeviceRegistryPropertyW")] static extern bool SetupDiSetDeviceRegistryProperty(IntPtr set, ref SP_DEVINFO_DATA d, int prop, byte[] buf, int size);
     [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiCallClassInstaller(int fn, IntPtr set, ref SP_DEVINFO_DATA d);
     [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
     [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr hwnd, string hwid, string inf, int flags, out bool reboot);
