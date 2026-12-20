@@ -1,0 +1,21 @@
+// Regras do Tailscale para o TELAR (cole em https://login.tailscale.com/admin/acls/file e clique em Save).
+// - Seus aparelhos (sua conta) continuam alcançando tudo: os seus e os PCs dos amigos.
+// - PCs dos amigos (marcados com a etiqueta tag:telar-amigo) só alcançam as portas do TELAR nos seus PCs:
+//   nada de pasta compartilhada, impressora ou qualquer outro serviço seu, e um amigo não enxerga o PC de outro amigo.
+// - Aparelho com etiqueta nunca expira (não precisa mais do "Disable key expiry").
+// Para marcar o PC de um amigo: Machines -> ... ao lado do PC -> Edit ACL tags -> tag:telar-amigo -> Save.
+{
+	"tagOwners": {
+		"tag:telar-amigo": ["autogroup:admin"],
+	},
+	"acls": [
+		// você: tudo
+		{"action": "accept", "src": ["autogroup:member"], "dst": ["*:*"]},
+		// amigos: só o TELAR dos seus PCs (para eles também poderem acessar o seu, depois que você clicar em Aceitar)
+		{"action": "accept", "src": ["tag:telar-amigo"], "proto": "tcp", "dst": ["autogroup:member:47984,47989,48010"]},
+		{"action": "accept", "src": ["tag:telar-amigo"], "proto": "udp", "dst": ["autogroup:member:47700,47998-48010"]},
+	],
+	"ssh": [
+		{"action": "check", "src": ["autogroup:member"], "dst": ["autogroup:self"], "users": ["autogroup:nonroot", "root"]},
+	],
+}

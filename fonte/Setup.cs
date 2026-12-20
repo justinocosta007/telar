@@ -88,7 +88,9 @@ class TelaSetup : Janela
                 if (papel == "forte")
                 {
                     Passo("Copiando o motor de transmissão...");
-                    Util.RodarCodigo("sc", "stop " + App.Servico, 20000);
+                    // v31: programas do Windows sempre pelo caminho completo (Sis). O instalador roda como administrador e
+                    // costuma ser aberto da pasta Downloads: chamando só "sc", um "sc.exe" falso deixado ali rodaria no lugar
+                    Util.RodarCodigo(Sis.Sc, "stop " + App.Servico, 20000);
                     for (int i = 0; i < 40 && Process.GetProcessesByName("sunshine").Length > 0; i++) Thread.Sleep(250);
                     Extrair(zip, "motor/", App.MotorDir);
                     Extrair(zip, "drivers/", Path.Combine(raizPF, "drivers"));
@@ -103,15 +105,19 @@ class TelaSetup : Janela
             if (papel == "forte")
             {
                 Passo("Ligando o motor (placa de vídeo, firewall, controle)...");
-                File.Delete(Path.Combine(Path.GetTempPath(), "telar-motor.txt"));
-                int c = Util.RodarCodigo(telar, "--instalar-forte", 10 * 60 * 1000);
-                string resumo = Path.Combine(Path.GetTempPath(), "telar-motor.txt");
-                if (File.Exists(resumo)) foreach (var l in File.ReadAllLines(resumo)) Log("  " + l);
+                // v31: o instalador diz, antes de ligar o motor, se este PC só recebe acesso remoto (TELAR-Acesso-Remoto.exe)
+                // ou se é o PC Forte de casa. O ajuste do motor e a regra de quem entra sem perguntar dependem disso
+                var marca = Config.Carregar(); marca.Set("forte.remoto", Remoto ? "1" : "0"); marca.Salvar();
+                // v31: o resumo fica numa pasta onde só administrador grava (antes era na pasta temporária do usuário)
+                try { File.Delete(Motor.ArqResumo); } catch { }
+                try { File.Delete(Path.Combine(Path.GetTempPath(), "telar-motor.txt")); } catch { }
+                int c = Util.RodarCodigo(telar, "--instalar-forte" + Motor.ArgConta(), 10 * 60 * 1000);
+                try { if (File.Exists(Motor.ArqResumo)) foreach (var l in File.ReadAllLines(Motor.ArqResumo)) Log("  " + l); } catch { }
                 if (c != 0) { Log("O motor não ligou (código " + c + ")."); return false; }
             }
             else
             {
-                Util.RodarCodigo("powercfg", "/setactive SCHEME_MIN", 10000);
+                Util.RodarCodigo(Sis.Powercfg, "/setactive SCHEME_MIN", 10000);
                 Log("  Plano de energia: Alto desempenho");
             }
 
@@ -123,7 +129,7 @@ class TelaSetup : Janela
             Log("  Atalhos criados na área de trabalho e no menu Iniciar");
 
             // abre o TELAR sem herdar o modo administrador do instalador
-            Process.Start("explorer.exe", "\"" + telar + "\"");
+            Process.Start(Sis.Explorer, "\"" + telar + "\"");
             return true;
         }
         catch (Exception e)
@@ -134,8 +140,13 @@ class TelaSetup : Janela
     }
 
     // copia do pacote todas as entradas que começam com o prefixo (ou o arquivo exato)
+    // v31: (1) nenhum arquivo do pacote sai da pasta de destino (nome com "..\" é recusado);
+    // (2) o instalador roda como administrador e a pasta do TELAR fica dentro da pasta do usuário, onde qualquer programa
+    // grava: se alguma pasta do caminho for um atalho para outro lugar (junção), não copia nada por cima dela, senão um
+    // programa comum conseguiria fazer o instalador escrever em pastas do sistema
     static void Extrair(ZipArchive zip, string prefixo, string destino)
     {
+        string raiz = Path.GetFullPath(destino).TrimEnd('\\');
         foreach (var e in zip.Entries)
         {
             // o .NET Framework grava os caminhos do zip com "\"; aceita os dois
@@ -151,8 +162,14 @@ class TelaSetup : Janela
                 if (!string.Equals(nome, prefixo, StringComparison.OrdinalIgnoreCase)) continue;
                 rel = Path.GetFileName(nome);
             }
-            string alvo = Path.Combine(destino, rel.Replace('/', '\\'));
+            string alvo = Path.GetFullPath(Path.Combine(raiz, rel.Replace('/', '\\')));
+            if (!alvo.StartsWith(raiz + "\\", StringComparison.OrdinalIgnoreCase)) throw new IOException("O pacote do instalador tem um caminho inválido: " + e.FullName);
+            for (string p = Path.GetDirectoryName(alvo); p != null && p.Length >= raiz.Length; p = Path.GetDirectoryName(p))
+                if (Directory.Exists(p) && (File.GetAttributes(p) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("A pasta " + p + " é um atalho para outro lugar. Apague esse atalho e rode o instalador de novo.");
             Directory.CreateDirectory(Path.GetDirectoryName(alvo));
+            // arquivo que é um atalho para outro arquivo: apaga o atalho em vez de escrever no que ele aponta
+            if (File.Exists(alvo) && (File.GetAttributes(alvo) & FileAttributes.ReparsePoint) != 0) File.Delete(alvo);
             e.ExtractToFile(alvo, true);
         }
     }

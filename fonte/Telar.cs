@@ -22,10 +22,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("TELAR")]
 [assembly: System.Reflection.AssemblyProduct("TELAR")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+// v31: as DLLs do Windows que o TELAR chama (iphlpapi, winmm, setupapi, wintrust...) só são carregadas da System32.
+// Sem isso o Windows procura primeiro na pasta do próprio programa: uma DLL falsa deixada ao lado do TELAR-Setup.exe
+// (na pasta Downloads) rodaria como administrador
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 static class App
 {
-    public const int Versao = 30;
+    public const int Versao = 31;
     public const string SiteUrl = "https://justinocosta007.github.io/telar/";
     public static readonly string Pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TELAR");
     public static readonly string PastaPrograma = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TELAR");
@@ -49,16 +53,33 @@ static class App
     public static readonly Color Ok = Color.FromArgb(80, 200, 120);
     public static readonly Color Ruim = Color.FromArgb(240, 110, 100);
 
+    // regras das conexões seguras (HTTPS) do TELAR inteiro
+    public static void PrepararRede()
+    {
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        // v31 (segurança): antes o TELAR aceitava QUALQUER certificado em QUALQUER site, inclusive na atualização automática
+        // (alguém no meio do caminho podia entregar um TELAR falso). Agora só o motor deste PC (127.0.0.1:47990, certificado
+        // próprio) passa sem conferência; o resto (GitHub, Tailscale) exige certificado válido de verdade.
+        // E do motor só vale o certificado que está na pasta dele (Motor.CertificadoDoMotor): outro programa que ocupe a porta
+        // 47990 com o motor parado não consegue se passar por ele para receber a senha interna.
+        ServicePointManager.ServerCertificateValidationCallback = (s, cert, chain, erros) =>
+        {
+            if (erros == System.Net.Security.SslPolicyErrors.None) return true;
+            var req = s as HttpWebRequest;
+            return req != null && req.RequestUri.IsLoopback && req.RequestUri.Port == 47990 && Motor.CertificadoDoMotor(cert);
+        };
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
-        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+        PrepararRede();
         Directory.CreateDirectory(Pasta);
 
         if (args.Length >= 1 && args[0] == "--instalar-forte") return Motor.InstalarForte();
         if (args.Length >= 1 && args[0] == "--desinstalar") return Instalacao.Desinstalar();
         if (args.Length >= 1 && args[0] == "--instalar-tela") return MonitorVirtual.InstalarComoAdmin();
+        if (args.Length >= 1 && args[0] == "--seguranca") return Motor.AplicarSegurancaAdmin();
         if (args.Length >= 1 && args[0] == "--telas") { File.WriteAllText(Path.Combine(Path.GetTempPath(), "telar-telas.txt"), MonitorVirtual.Descrever()); return 0; }
 
         Application.EnableVisualStyles();
@@ -117,12 +138,34 @@ static class App
     }
 }
 
+// v31: os programas do Windows são sempre chamados pelo caminho completo (C:\Windows\System32\...).
+// Chamando só "netsh" ou "sc", o Windows procura primeiro na pasta de onde o TELAR (ou o instalador) foi aberto:
+// um "sc.exe" falso em Downloads, ao lado do TELAR-Setup.exe, rodaria como administrador
+static class Sis
+{
+    static string S(string nome) { return Path.Combine(Environment.SystemDirectory, nome); }
+    public static string Sc { get { return S("sc.exe"); } }
+    public static string Netsh { get { return S("netsh.exe"); } }
+    public static string Powercfg { get { return S("powercfg.exe"); } }
+    public static string Pnputil { get { return S("pnputil.exe"); } }
+    public static string Cmd { get { return S("cmd.exe"); } }
+    public static string Msiexec { get { return S("msiexec.exe"); } }
+    public static string PowerShell { get { return S(@"WindowsPowerShell\v1.0\powershell.exe"); } }
+    public static string Explorer { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"); } }
+}
+
 // ---------------- configuração simples chave=valor ----------------
 class Config
 {
     readonly Dictionary<string, string> d = new Dictionary<string, string>();
     static string Arq { get { return Path.Combine(App.Pasta, "config.ini"); } }
     public static Config Carregar()
+    {
+        // outra janela do TELAR gravando neste instante: tenta de novo; se ainda assim não ler, segue com tudo no padrão
+        try { return Ler(); }
+        catch (IOException) { Thread.Sleep(80); try { return Ler(); } catch (IOException) { return new Config(); } }
+    }
+    static Config Ler()
     {
         var c = new Config();
         if (File.Exists(Arq))
@@ -133,19 +176,59 @@ class Config
             }
         return c;
     }
-    public string Get(string k) { string v; return d.TryGetValue(k, out v) ? v : ""; }
+    // v31: Get/Set com trava. A mesma cópia é usada pela janela e pelas tarefas em segundo plano ao mesmo tempo,
+    // e o dicionário do .NET estraga (ou dá erro) quando um lê enquanto o outro escreve
+    public string Get(string k) { lock (d) { string v; return d.TryGetValue(k, out v) ? v : ""; } }
+    // a chave existe no arquivo, mesmo vazia?
+    public bool Tem(string k) { lock (d) return d.ContainsKey(k); }
     readonly HashSet<string> mudou = new HashSet<string>();
-    public void Set(string k, string v) { d[k] = v ?? ""; mudou.Add(k); }
+    // v31: chave e valor nunca levam quebra de linha. O config.ini é uma linha por chave: um nome de PC vindo da rede com
+    // uma quebra de linha dentro escrevia linhas novas no arquivo (ex.: "aceito.<endereço>=1", pulando o Aceitar)
+    static string UmaLinha(string v)
+    {
+        if (v == null) return "";
+        if (v.IndexOfAny(new[] { '\r', '\n', '\0', '\u2028', '\u2029', '\u0085' }) < 0) return v;
+        return v.Replace('\r', ' ').Replace('\n', ' ').Replace('\0', ' ').Replace('\u2028', ' ').Replace('\u2029', ' ').Replace('\u0085', ' ');
+    }
+    public void Set(string k, string v)
+    {
+        k = UmaLinha(k).Replace("=", "").Trim();
+        if (k == "") return;
+        lock (d) { d[k] = UmaLinha(v); mudou.Add(k); }
+    }
     // grava só o que esta cópia mudou por cima do arquivo atual: duas janelas do TELAR abertas
     // (PC Forte + Acessar outro PC) não apagam o que a outra salvou
     public void Salvar()
     {
         lock (typeof(Config))
         {
-            var atual = Carregar();
-            foreach (var k in mudou) atual.d[k] = d[k];
-            foreach (var p in atual.d) if (!mudou.Contains(p.Key)) d[p.Key] = p.Value;
-            File.WriteAllLines(Arq, atual.d.Select(p => p.Key + "=" + p.Value).ToArray(), Encoding.UTF8);
+            // v31: uma janela de cada vez também entre os dois TELARs abertos (cada um é um programa separado)
+            Mutex mx = null; bool meu = false;
+            try { mx = new Mutex(false, "TELAR-config"); try { meu = mx.WaitOne(3000); } catch (AbandonedMutexException) { meu = true; } } catch { }
+            try
+            {
+                // sem conseguir ler o arquivo atual não grava nada (gravar por cima apagaria o que as outras chaves tinham);
+                // o que mudou continua guardado nesta cópia e vai na próxima vez
+                Config atual;
+                try { atual = Ler(); }
+                catch (IOException) { Thread.Sleep(80); try { atual = Ler(); } catch (IOException e) { App.AnotarErro(e); return; } }
+                string[] linhas;
+                lock (d)
+                {
+                    foreach (var k in mudou) atual.d[k] = d[k];
+                    foreach (var p in atual.d) if (!mudou.Contains(p.Key)) d[p.Key] = p.Value;
+                    linhas = atual.d.Select(p => p.Key + "=" + p.Value).ToArray();
+                }
+                // v31: grava num arquivo ao lado e troca de uma vez: faltar luz no meio não deixa o config.ini pela metade
+                string tmp = Arq + ".tmp";
+                try
+                {
+                    File.WriteAllLines(tmp, linhas, Encoding.UTF8);
+                    if (File.Exists(Arq)) File.Replace(tmp, Arq, null); else File.Move(tmp, Arq);
+                }
+                catch { File.WriteAllLines(Arq, linhas, Encoding.UTF8); try { File.Delete(tmp); } catch { } }
+            }
+            finally { if (mx != null) { if (meu) try { mx.ReleaseMutex(); } catch { } mx.Dispose(); } }
         }
     }
 }
@@ -206,10 +289,12 @@ static class Instalacao
             catch { }
             return 0;
         }
-        Util.RodarCodigo("sc", "stop " + App.Servico, 20000);
+        Util.RodarCodigo(Sis.Sc, "stop " + App.Servico, 20000);
         Thread.Sleep(1500);
-        Util.RodarCodigo("sc", "delete " + App.Servico, 20000);
-        Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
+        Util.RodarCodigo(Sis.Sc, "delete " + App.Servico, 20000);
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
+        // v31: a regra do microfone (UDP 47700) também sai; antes ficava para sempre no firewall depois de remover o TELAR
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall delete rule name=\"TELAR Microfone\"", 20000);
         MonitorVirtual.Remover();
         foreach (var nome in new[] { "sunshine", "telar-cliente" })
             foreach (var p in Process.GetProcessesByName(nome)) try { p.Kill(); } catch { }
@@ -218,7 +303,10 @@ static class Instalacao
         try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(ChaveUninstall, false); } catch { }
         try { Directory.Delete(App.Pasta, true); } catch { }
         // o próprio TELAR.exe está aberto: apaga a pasta depois que este processo sair
-        Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 3 /nobreak >nul & rmdir /s /q \"" + App.PastaPrograma + "\"") { CreateNoWindow = true, UseShellExecute = false });
+        // v31: cmd e timeout pelo caminho completo e partindo da System32 (o cmd procura primeiro na pasta atual, que podia ser
+        // a do próprio TELAR, onde qualquer programa do usuário consegue gravar um "timeout.bat")
+        Process.Start(new ProcessStartInfo(Sis.Cmd, "/c \"\"" + Path.Combine(Environment.SystemDirectory, "timeout.exe") + "\" /t 3 /nobreak >nul & rmdir /s /q \"" + App.PastaPrograma + "\"\"")
+            { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory });
         MessageBox.Show("TELAR removido.", "TELAR");
         return 0;
     }
@@ -269,9 +357,17 @@ static class Atualizacao
             var mv = System.Text.RegularExpressions.Regex.Match(json, "\"version\"\\s*:\\s*(\\d+)");
             var me = System.Text.RegularExpressions.Regex.Match(json, "\"exe\"\\s*:\\s*\"([^\"]+)\"");
             if (!mv.Success || int.Parse(mv.Groups[1].Value) <= App.Versao) return false;
+            // v31: só instala a versão nova se ela vier assinada pela sua chave de publicação (fica só no seu PC).
+            // Sem isso, quem conseguisse mexer no site (ou na rede no meio do caminho) instalava um programa dele em todos os TELARs.
+            var info = LerAssinatura(json);
+            if (info == null || !AssinaturaOk(int.Parse(mv.Groups[1].Value), info[0], info[1], info[2]))
+            { App.Anotar("atualização v" + mv.Groups[1].Value + " recusada: sem assinatura válida"); return false; }
+            string nomeExe = me.Success ? me.Groups[1].Value : "telar.exe";
+            if (!Regex.IsMatch(nomeExe, @"^[A-Za-z0-9_.-]+\.exe$")) return false;
             string novo = atual + ".new";
-            wc.DownloadFile(App.SiteUrl + (me.Success ? me.Groups[1].Value : "telar.exe") + "?t=" + DateTime.UtcNow.Ticks, novo);
-            if (new FileInfo(novo).Length < 20000) { File.Delete(novo); return false; }
+            wc.DownloadFile(App.SiteUrl + nomeExe + "?t=" + DateTime.UtcNow.Ticks, novo);
+            if (new FileInfo(novo).Length < 20000 || !string.Equals(Sha256(novo), info[0], StringComparison.OrdinalIgnoreCase))
+            { App.Anotar("atualização v" + mv.Groups[1].Value + " recusada: o arquivo baixado não bate com a assinatura"); File.Delete(novo); return false; }
             // o Windows deixa renomear um exe em uso; a cópia velha é apagada na próxima abertura
             File.Move(atual, atual + ".old");
             try { File.Move(novo, atual); }
@@ -282,22 +378,85 @@ static class Atualizacao
         }
         catch { return false; }
     }
+
+    // { sha256 do telar.exe, sha256 do instalador, assinatura } lidos do version.json; null se faltar
+    public static string[] LerAssinatura(string json)
+    {
+        Func<string, string> C = k => { var m = Regex.Match(json ?? "", "\"" + k + "\"\\s*:\\s*\"([^\"]*)\""); return m.Success ? m.Groups[1].Value : null; };
+        string exe = C("sha256"), setup = C("setup_sha256"), sig = C("sig");
+        return exe == null || sig == null ? null : new[] { exe, setup ?? "", sig };
+    }
+
+    // a assinatura cobre "TELAR|versão|sha256 do exe|sha256 do instalador", com a chave pública que vai dentro do TELAR
+    public static bool AssinaturaOk(int versao, string exeSha, string setupSha, string sigB64)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(ChaveAtualizacao.Publica) || string.IsNullOrEmpty(sigB64)) return false;
+            using (var rsa = new RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.FromXmlString(ChaveAtualizacao.Publica);
+                var dados = Encoding.UTF8.GetBytes("TELAR|" + versao + "|" + exeSha.ToLowerInvariant() + "|" + (setupSha ?? "").ToLowerInvariant());
+                return rsa.VerifyData(dados, Convert.FromBase64String(sigB64), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+        }
+        catch (Exception e) { App.AnotarErro(e); return false; }
+    }
+
+    public static string Sha256(string arq)
+    {
+        using (var f = File.OpenRead(arq)) return Sha256(f);
+    }
+    public static string Sha256(Stream f)
+    {
+        using (var h = SHA256.Create()) return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
+    }
+
+    // instalador completo (receptor que faltava): confere com o version.json assinado antes de rodar como administrador.
+    // v31: recebe o arquivo já aberto e travado por quem chamou (BaixarReceptor), para o que foi conferido ser exatamente
+    // o que vai rodar; e não aceita um instalador mais velho que este TELAR (versão antiga assinada servida de novo)
+    public static bool InstaladorConfere(Stream arquivo)
+    {
+        try
+        {
+            var wc = new Cliente(); wc.Headers[HttpRequestHeader.CacheControl] = "no-cache";
+            string json = wc.DownloadString(App.SiteUrl + "version.json?t=" + DateTime.UtcNow.Ticks);
+            var mv = Regex.Match(json, "\"version\"\\s*:\\s*(\\d+)");
+            var info = LerAssinatura(json);
+            int versao;
+            return mv.Success && int.TryParse(mv.Groups[1].Value, out versao) && versao >= App.Versao
+                && info != null && info[1] != "" && AssinaturaOk(versao, info[0], info[1], info[2])
+                && string.Equals(Sha256(arquivo), info[1], StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
 }
 
 // ---------------- utilidades ----------------
 static class Util
 {
-    public static string Rodar(string exe, string args, int timeoutMs)
+    public static string Rodar(string exe, string args, int timeoutMs) { return Rodar(exe, args, timeoutMs, null); }
+    // v31: a saída é lida em segundo plano e o tempo-limite vale de verdade. Antes o TELAR esperava o programa fechar a saída
+    // ANTES de começar a contar o tempo (um "tailscale status" travado prendia quem chamou para sempre) e ninguém lia a
+    // saída de erros (com ela cheia, o programa chamado parava de vez). As linhas voltam separadas por "\n"
+    public static string Rodar(string exe, string args, int timeoutMs, Encoding codificacao)
     {
         try
         {
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            if (codificacao != null) psi.StandardOutputEncoding = codificacao;
+            var sb = new StringBuilder();
+            var fimSaida = new ManualResetEvent(false); // sem "using": uma linha atrasada ainda pode chegar depois da volta
             using (var p = Process.Start(psi))
             {
-                string o = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(timeoutMs);
-                return o;
+                p.OutputDataReceived += (s, e) => { if (e.Data == null) fimSaida.Set(); else lock (sb) sb.Append(e.Data).Append('\n'); };
+                p.ErrorDataReceived += delegate { };
+                p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } }
+                else fimSaida.WaitOne(2000); // o programa já saiu: espera o resto da saída chegar
             }
+            lock (sb) return sb.ToString();
         }
         catch { return ""; }
     }
@@ -354,9 +513,7 @@ static class Util
     {
         try
         {
-            var psi = new ProcessStartInfo("netsh", "wlan show interfaces") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = System.Text.Encoding.GetEncoding(850) };
-            string txt;
-            using (var p = Process.Start(psi)) { txt = p.StandardOutput.ReadToEnd(); p.WaitForExit(5000); }
+            string txt = Rodar(Sis.Netsh, "wlan show interfaces", 5000, System.Text.Encoding.GetEncoding(850));
             int taxa = int.MaxValue, sinal = -1;
             foreach (var linha in txt.Split('\n'))
             {
@@ -388,8 +545,34 @@ static class Util
     {
         if (ip == null) return null;
         ip = ip.Trim(); if (ip.StartsWith("::ffff:")) ip = ip.Substring(7);
+        // v31: só a forma comum "a.b.c.d". O Windows também aceita "10.1" ou "0x0A.1.1.1", que passavam nas conferências
+        // com um texto diferente do endereço de verdade
+        if (!Regex.IsMatch(ip, @"^\d{1,3}(\.\d{1,3}){3}$")) return null;
         IPAddress a; if (!IPAddress.TryParse(ip, out a) || a.AddressFamily != AddressFamily.InterNetwork) return null;
         return a.GetAddressBytes();
+    }
+    // v31: o endereço IPv4 "limpo" (só números e pontos) ou null. Tudo que vem de fora (digitado, config.ini, --ip, rede)
+    // passa por aqui antes de virar parte de uma linha de comando ou de um endereço de pedido
+    public static string IpLimpo(string ip)
+    {
+        var b = Bytes(ip);
+        return b == null ? null : b[0] + "." + b[1] + "." + b[2] + "." + b[3];
+    }
+    // v31: nome de PC que veio da rede (ou do config.ini): sem caracteres de controle nem os separadores que o TELAR usa
+    // para guardar as listas, e com tamanho limitado. Um PC com nome malicioso não escreve mais nada fora do lugar dele
+    public static string NomeLimpo(string nome, string padrao)
+    {
+        if (nome == null) return padrao;
+        var sb = new StringBuilder();
+        foreach (char c in nome)
+        {
+            if (sb.Length >= 48) break;
+            bool ruim = char.IsControl(c) || c == '|' || c == ';' || c == '¦' || char.GetUnicodeCategory(c) == UnicodeCategory.Format
+                || c == '\u2028' || c == '\u2029';
+            sb.Append(ruim ? ' ' : c);
+        }
+        string r = sb.ToString().Trim();
+        return r == "" ? padrao : r;
     }
 
     // o PC desse endereço está ligado? Na rede de casa pergunta direto à placa de rede dele (ARP),
@@ -401,6 +584,56 @@ static class Util
         if (b == null || !RedeDeCasa(ip)) return false;
         try { var mac = new byte[6]; int t = 6; return SendARP(BitConverter.ToUInt32(b, 0), 0, mac, ref t) == 0; }
         catch { return false; }
+    }
+    // v31: a rede por onde chega este endereço está marcada como Pública no Windows (Wi-Fi de hotel, café, faculdade)?
+    // true = pública; false = particular (de casa) ou de empresa; null = não deu para saber
+    public static bool? RedePublica(string ip)
+    {
+        try
+        {
+            var b = Bytes(ip);
+            if (b == null) return null;
+            int placa = -1, comSaida = -1;
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                var p = ni.GetIPProperties();
+                int indice;
+                try { indice = p.GetIPv4Properties().Index; } catch { continue; }
+                foreach (var u in p.UnicastAddresses)
+                {
+                    if (u.Address.AddressFamily != AddressFamily.InterNetwork || u.IPv4Mask == null) continue;
+                    byte[] a = u.Address.GetAddressBytes(), m = u.IPv4Mask.GetAddressBytes();
+                    if (m.All(x => x == 0)) continue;
+                    bool mesma = true;
+                    for (int i = 0; i < 4; i++) if ((a[i] & m[i]) != (b[i] & m[i])) mesma = false;
+                    if (mesma) placa = indice; // o aparelho está na mesma rede desta placa
+                }
+                if (comSaida < 0 && p.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))) comSaida = indice;
+            }
+            // aparelho atrás de outro roteador da casa: vale a rede por onde este PC sai para a internet
+            if (placa < 0) placa = comSaida;
+            if (placa < 0) return null;
+            using (var q = new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT InterfaceIndex, NetworkCategory FROM MSFT_NetConnectionProfile"))
+                foreach (ManagementObject o in q.Get())
+                    if (Convert.ToInt32(o["InterfaceIndex"]) == placa) return Convert.ToInt32(o["NetworkCategory"]) == 0;
+            return null;
+        }
+        catch { return null; }
+    }
+    // v31: a placa de rede (MAC) de um aparelho da rede de casa, ex.: "A4-5E-60-12-34-56"; "" se não respondeu
+    // (aparelho desligado ou atrás de outro roteador)
+    public static string Mac(string ip)
+    {
+        var b = Bytes(ip);
+        if (b == null || !RedeDeCasa(ip)) return "";
+        try
+        {
+            var mac = new byte[6]; int t = 6;
+            if (SendARP(BitConverter.ToUInt32(b, 0), 0, mac, ref t) != 0 || t < 6 || mac.All(x => x == 0)) return "";
+            return BitConverter.ToString(mac, 0, 6);
+        }
+        catch { return ""; }
     }
 
     // código usado na rede de casa: sai da identidade do motor do PC Forte, então os dois lados chegam
@@ -419,15 +652,22 @@ static class Util
     {
         try
         {
+            ip = IpLimpo(ip);
+            if (ip == null) return null;
             var req = (HttpWebRequest)WebRequest.Create("http://" + ip + ":47989/serverinfo");
             req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs; req.Proxy = null;
+            req.AllowAutoRedirect = false; // a resposta vem daquele endereço e de mais nenhum
             using (var r = req.GetResponse())
             using (var s = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
             {
-                string xml = s.ReadToEnd();
+                // v31: lê no máximo 64 mil letras (a resposta de verdade tem ~1 mil): um aparelho qualquer da rede respondendo
+                // na porta do motor não consegue mais encher a memória deste PC, nem pôr o que quiser no nome mostrado e guardado
+                var buf = new char[65536];
+                string xml = new string(buf, 0, s.ReadBlock(buf, 0, buf.Length));
                 var n = System.Text.RegularExpressions.Regex.Match(xml, "<hostname>([^<]*)</hostname>");
                 var u = System.Text.RegularExpressions.Regex.Match(xml, "<uniqueid>([^<]*)</uniqueid>");
-                return new[] { n.Success ? n.Groups[1].Value : ip, u.Success ? u.Groups[1].Value : "" };
+                // a identidade do motor só entra numa conta (CodigoDaRede), nunca é mostrada nem guardada: vai como veio
+                return new[] { NomeLimpo(n.Success ? n.Groups[1].Value : ip, ip), u.Success ? u.Groups[1].Value : "" };
             }
         }
         catch { return null; }
@@ -468,6 +708,8 @@ static class Util
             }
         }
         var achados = new List<string>();
+        // v31: só endereços de verdade, da rede de casa ou do Tailscale (a lista guardada no config.ini também passa por aqui)
+        alvos = alvos.Select(IpLimpo).Where(a => a != null && Confiavel(a)).ToList();
         // poucos de cada vez: não abre centenas de conexões juntas
         System.Threading.Tasks.Parallel.ForEach(alvos.Distinct().ToList(), new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 24 }, ip =>
         {
@@ -492,7 +734,7 @@ static class Util
         foreach (var l in Rodar(App.TailscaleExe, "status", 5000).Split('\n'))
         {
             var p = l.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (p.Length >= 2 && p[0] == ip) return p[1].ToUpperInvariant();
+            if (p.Length >= 2 && p[0] == ip) return NomeLimpo(p[1].ToUpperInvariant(), "");
         }
         return "";
     }
@@ -501,7 +743,8 @@ static class Util
     static readonly Dictionary<string, bool> intermediario = new Dictionary<string, bool>();
     public static void CaminhoTailscale(string ip)
     {
-        if (!File.Exists(App.TailscaleExe)) return;
+        ip = IpLimpo(ip);
+        if (ip == null || !Tailscale(ip) || !File.Exists(App.TailscaleExe)) return;
         string o = Rodar(App.TailscaleExe, "ping -c 10 --timeout 2s " + ip, 25000);
         bool direto = System.Text.RegularExpressions.Regex.IsMatch(o, @"pong from .* via \d+\.\d+\.\d+\.\d+:\d+") || System.Text.RegularExpressions.Regex.IsMatch(o, @"pong from .* via \[");
         bool derp = o.Contains("via DERP");
@@ -528,6 +771,7 @@ static class Util
     // com ip: já entra direto naquele PC (clique no cartão do PC de fora)
     public static void AbrirAcesso(string ip)
     {
+        ip = IpLimpo(ip) ?? ""; // v31: só um endereço de verdade entra na linha de comando
         try { Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--acessar" + (ip != "" ? " --ip " + ip : "")) { UseShellExecute = false }); }
         catch (Exception e) { App.AnotarErro(e); }
     }
@@ -571,12 +815,18 @@ class JanelaPedido : JanelaSimples
         var bNao = Botao("Recusar", 390, 192, 110, App.Cinza);
         bSim.Click += delegate { Aceitou = true; Close(); };
         bNao.Click += delegate { Close(); };
-        AcceptButton = bSim;
+        // v31: Enter e Esc RECUSAM, e o botão Aceitar só acende depois de 2 segundos. Esta janela aparece por cima de tudo
+        // e pega o teclado: antes, quem estava digitando ou jogando apertava Enter e dava controle total do PC, para sempre,
+        // sem nem ter lido o pedido
+        AcceptButton = bNao; CancelButton = bNao;
+        bSim.Enabled = false;
+        var libera = new System.Windows.Forms.Timer { Interval = 2000 };
+        libera.Tick += delegate { libera.Stop(); bSim.Enabled = true; };
         // ninguém respondeu em 2 minutos: recusa (o pedido do outro lado também já desistiu)
         var t = new System.Windows.Forms.Timer { Interval = 120000 };
         t.Tick += delegate { t.Stop(); Close(); };
-        Shown += delegate { t.Start(); try { System.Media.SystemSounds.Exclamation.Play(); } catch { } Activate(); };
-        FormClosed += delegate { t.Dispose(); };
+        Shown += delegate { t.Start(); libera.Start(); try { System.Media.SystemSounds.Exclamation.Play(); } catch { } Activate(); ActiveControl = bNao; };
+        FormClosed += delegate { t.Dispose(); libera.Dispose(); };
     }
 }
 
@@ -617,7 +867,7 @@ class JanelaConvidar : JanelaSimples
         string codigo = tCodigo.Text.Trim();
         if (codigo.Contains("/")) codigo = JanelaTailscale.CodigoDoLink(codigo);
         codigo = new string(codigo.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
-        string nome = tNome.Text.Trim();
+        string nome = Util.NomeLimpo(tNome.Text, "");
         if (codigo.Length < 8) { Status("Digite o código que aparece no TELAR do computador da pessoa (letras e números).", Cores.Vermelho); return; }
         if (Util.IpTailscale() == "")
         {
@@ -641,7 +891,7 @@ class JanelaConvidar : JanelaSimples
                 if (nome != "") cfg.Set("apelido." + novo, nome);
                 // já entra na lista de "Acessar outro PC" (aba Fora de casa)
                 string pcs = cfg.Get("tv.pcs");
-                if (!pcs.Contains(novo + "|")) cfg.Set("tv.pcs", (pcs == "" ? "" : pcs + ";") + novo + "|" + (nome != "" ? nome : Util.NomeTailscale(novo)).Replace("|", " ").Replace(";", " ") + "|0|1|0");
+                if (!pcs.Contains(novo + "|")) cfg.Set("tv.pcs", (pcs == "" ? "" : pcs + ";") + novo + "|" + Util.NomeLimpo(nome != "" ? nome : Util.NomeTailscale(novo), novo) + "|0|1|0");
                 cfg.Salvar();
                 Status("Pronto! O computador " + (nome != "" ? "de " + nome + " " : "") + "entrou (" + novo + ").\nAgora: Acessar outro PC → Fora de casa → clique nele. Na primeira vez a pessoa clica em Aceitar lá.", Cores.Verde);
                 entrou = true;
@@ -701,9 +951,16 @@ class JanelaTailscale : Form
                 Status("Baixando o Tailscale (site oficial)...");
                 string arq = Path.Combine(Path.GetTempPath(), "telar-tailscale.msi");
                 Baixar("https://pkgs.tailscale.com/stable/tailscale-setup-latest-" + (Environment.Is64BitOperatingSystem ? "amd64" : "x86") + ".msi", arq);
-                if (!AssinadoPelaTailscale(arq)) { Status("O arquivo baixado não tem a assinatura da Tailscale. Não instalei. Tente de novo mais tarde."); return; }
-                Status("Instalando o Tailscale... (o Windows pede permissão: clique em Sim)");
-                using (var p = Process.Start(new ProcessStartInfo("msiexec.exe", "/i \"" + arq + "\" /quiet /norestart TS_UNATTENDEDMODE=always") { UseShellExecute = true, Verb = "runas" })) p.WaitForExit();
+                // v31: o arquivo fica aberto (ninguém consegue trocar, apagar nem renomear) da conferência da assinatura até o fim
+                // da instalação. Antes sobrava um instante entre conferir e instalar em que outro programa deste usuário podia
+                // trocar o arquivo, e o pedido de administrador do Windows aparece em nome do "Windows Installer" de qualquer jeito
+                using (new FileStream(arq, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (!Assinatura.Confere(arq, "Tailscale Inc.")) { Status("O arquivo baixado não tem a assinatura da Tailscale. Não instalei. Tente de novo mais tarde."); return; }
+                    Status("Instalando o Tailscale... (o Windows pede permissão: clique em Sim)");
+                    using (var p = Process.Start(new ProcessStartInfo(Sis.Msiexec, "/i \"" + arq + "\" /quiet /norestart TS_UNATTENDEDMODE=always") { UseShellExecute = true, Verb = "runas" }))
+                        if (p != null) p.WaitForExit();
+                }
                 for (int i = 0; i < 60 && !File.Exists(App.TailscaleExe); i++) Thread.Sleep(1000);
                 if (!File.Exists(App.TailscaleExe)) { Status("O Tailscale não foi instalado. Clique de novo para tentar."); return; }
                 Thread.Sleep(4000); // o serviço do Tailscale sobe logo depois
@@ -798,18 +1055,54 @@ class JanelaTailscale : Form
         using (var r = req.GetResponse()) using (var i = r.GetResponseStream()) using (var o = File.Create(arq)) i.CopyTo(o);
     }
 
-    static bool AssinadoPelaTailscale(string arq)
+}
+
+// v31: confere a assinatura digital de um arquivo do mesmo jeito que o Windows confere (WinVerifyTrust): o conteúdo do
+// arquivo bate com a assinatura, o certificado vem de uma autoridade confiável, valia na data em que assinou (carimbo de
+// tempo) e não foi revogado. A conferência antiga só lia o nome que estava no certificado: não via se o arquivo tinha sido
+// mexido depois de assinado, aceitava certificado vencido e qualquer empresa com "Tailscale" no nome
+static class Assinatura
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct WINTRUST_DATA
     {
+        public int cbStruct; public IntPtr pPolicyCallbackData, pSIPClientData; public int dwUIChoice, fdwRevocationChecks, dwUnionChoice;
+        public IntPtr pFile; public int dwStateAction; public IntPtr hWVTStateData, pwszURLReference; public int dwProvFlags, dwUIContext; public IntPtr pSignatureSettings;
+    }
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    static extern int WinVerifyTrust(IntPtr hwnd, ref Guid acao, ref WINTRUST_DATA dados);
+
+    // true só se o arquivo tem assinatura válida E quem assinou tem exatamente esse nome (ex.: "Tailscale Inc.")
+    public static bool Confere(string arq, string assinante)
+    {
+        IntPtr pArq = IntPtr.Zero, pInfo = IntPtr.Zero;
         try
         {
-            var c = new System.Security.Cryptography.X509Certificates.X509Certificate2(System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(arq));
-            if (!c.Subject.Contains("Tailscale")) return false;
-            var ch = new System.Security.Cryptography.X509Certificates.X509Chain();
-            ch.ChainPolicy.RevocationMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
-            ch.ChainPolicy.VerificationFlags = System.Security.Cryptography.X509Certificates.X509VerificationFlags.IgnoreNotTimeValid;
-            return ch.Build(c);
+            // WINTRUST_FILE_INFO: tamanho, caminho do arquivo, hFile e pgKnownSubject (os dois últimos vazios)
+            int tam = 4 * IntPtr.Size;
+            pArq = Marshal.StringToHGlobalUni(arq);
+            pInfo = Marshal.AllocHGlobal(tam);
+            for (int i = 0; i < tam; i++) Marshal.WriteByte(pInfo, i, 0);
+            Marshal.WriteInt32(pInfo, 0, tam);
+            Marshal.WriteIntPtr(pInfo, IntPtr.Size, pArq);
+            var d = new WINTRUST_DATA();
+            d.cbStruct = Marshal.SizeOf(typeof(WINTRUST_DATA));
+            d.dwUIChoice = 2;           // sem janelas
+            d.fdwRevocationChecks = 1;  // confere se o certificado foi revogado
+            d.dwUnionChoice = 1;        // é um arquivo
+            d.pFile = pInfo;
+            d.dwProvFlags = 0x80;       // revogação da cadeia inteira, menos a raiz
+            var acao = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"); // conferência padrão de assinatura de programas
+            if (WinVerifyTrust(new IntPtr(-1), ref acao, ref d) != 0) return false;
+            using (var c = new System.Security.Cryptography.X509Certificates.X509Certificate2(System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(arq)))
+                return string.Equals(c.GetNameInfo(System.Security.Cryptography.X509Certificates.X509NameType.SimpleName, false), assinante, StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
+        finally
+        {
+            if (pInfo != IntPtr.Zero) Marshal.FreeHGlobal(pInfo);
+            if (pArq != IntPtr.Zero) Marshal.FreeHGlobal(pArq);
+        }
     }
 }
 
@@ -1006,6 +1299,7 @@ static class Microfone
             UdpClient udp;
             try { udp = new UdpClient(Porta); } catch (Exception e) { App.Anotar("microfone: porta " + Porta + " ocupada (" + e.Message + ")"); return; }
             udp.Client.ReceiveTimeout = 3000;
+            DateTime conferiuTransmissao = DateTime.MinValue; bool transmitindo = false;
             IntPtr h = IntPtr.Zero; var livres = new Queue<IntPtr>(); var tocando = new List<IntPtr>();
             Action fechar = () =>
             {
@@ -1021,7 +1315,11 @@ static class Microfone
                 catch { fechar(); continue; } // 3 s sem voz: solta o aparelho de som
                 // pedido de teste de rede do PC da TV: responde com uma rajada medida (TesteRede)
                 if (d.Length >= 8 && d[0] == 'T' && d[1] == 'Q' && Util.Confiavel(de.Address.ToString())) { TesteRede.Responder(d, de, udp); continue; }
-                if (d.Length < 6 || d[0] != 'T' || d[1] != 'M' || !Util.Confiavel(de.Address.ToString())) continue;
+                if (d.Length < 6 || d[0] != 'T' || d[1] != 'M' || !Util.RedeDeCasa(de.Address.ToString())) continue;
+                // v31: voz só entra no microfone virtual com uma transmissão aberta (o microfone é só da TV de casa):
+                // antes qualquer aparelho da rede podia falar no seu Discord pelo "Steam Streaming Microphone"
+                if ((DateTime.Now - conferiuTransmissao).TotalSeconds > (transmitindo ? 15 : 3)) { transmitindo = Motor.AlguemConectadoAgora(); conferiuTransmissao = DateTime.Now; }
+                if (!transmitindo) continue;
                 try
                 {
                     if (h == IntPtr.Zero)
@@ -1056,8 +1354,8 @@ static class Microfone
     // regra do firewall do PC Forte (só rede de casa e Tailscale); precisa de administrador
     public static void LiberarFirewall()
     {
-        Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Microfone\"", 20000);
-        Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Microfone\" dir=in action=allow protocol=udp localport=" + Porta + " remoteip=localsubnet,100.64.0.0/10 enable=yes", 20000);
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall delete rule name=\"TELAR Microfone\"", 20000);
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall add rule name=\"TELAR Microfone\" dir=in action=allow protocol=udp localport=" + Porta + " remoteip=" + Motor.Origens + " enable=yes", 20000);
     }
 }
 
@@ -1067,18 +1365,45 @@ static class Microfone
 static class TesteRede
 {
     const int Tam = 1200;
-    public class Resultado { public double Mbps, Perda, JitterMs; public DateTime Quando; public string Ip; public override string ToString() { return Mbps.ToString("0") + " Mbps entregues, perda " + Perda.ToString("0.0") + "%, jitter " + JitterMs.ToString("0.0") + " ms"; } }
+    public class Resultado { public double Mbps, Perda, JitterMs; public int Pedido; public DateTime Quando; public string Ip; public override string ToString() { return Mbps.ToString("0") + " Mbps entregues, perda " + Perda.ToString("0.0") + "%, jitter " + JitterMs.ToString("0.0") + " ms"; } }
     static DateTime ultimo = DateTime.MinValue;
     // v25: o PC da TV mede o Wi-Fi logo antes de abrir o jogo: serve de aviso de que alguém vai usar o PC Forte
     public static DateTime UltimoPedido = DateTime.MinValue;
 
     // PC Forte: TQ + id(2) + Mbps(2) + ms(2)
     // responde pelo mesmo socket da porta 47700: o firewall do PC da TV só deixa entrar a resposta vinda da porta que ele chamou
+    // v31: limite por endereço de quem pede. Um pedido de 8 bytes devolve até dezenas de megabytes: com o endereço de origem
+    // falsificado, um aparelho qualquer da rede usava o PC Forte para inundar outro (a TV, o roteador) sem parar.
+    // Agora: no máximo 4 rajadas por minuto para o mesmo endereço e 8 por minuto no total, uma de cada vez (2 s entre elas).
+    // O uso normal é 1 rajada por conexão (mais as reconexões e o botão "Medir" das Configurações)
+    static readonly Dictionary<string, List<DateTime>> porEndereco = new Dictionary<string, List<DateTime>>();
+    static readonly List<DateTime> todos = new List<DateTime>();
+    static bool Liberado(string ip)
+    {
+        lock (todos)
+        {
+            var agora = DateTime.UtcNow;
+            if ((agora - ultimo).TotalSeconds < 2) return false;
+            todos.RemoveAll(t => (agora - t).TotalSeconds > 60);
+            if (todos.Count >= 8) return false;
+            List<DateTime> meus;
+            if (!porEndereco.TryGetValue(ip, out meus)) porEndereco[ip] = meus = new List<DateTime>();
+            meus.RemoveAll(t => (agora - t).TotalSeconds > 60);
+            if (meus.Count >= 4) return false;
+            meus.Add(agora); todos.Add(agora); ultimo = agora;
+            // não deixa a lista de endereços crescer para sempre
+            if (porEndereco.Count > 64) foreach (var k in porEndereco.Where(p => p.Value.Count == 0 || (agora - p.Value[p.Value.Count - 1]).TotalSeconds > 60).Select(p => p.Key).ToList()) porEndereco.Remove(k);
+            return true;
+        }
+    }
+
     public static void Responder(byte[] d, IPEndPoint para, UdpClient u)
     {
+        if (!Liberado(para.Address.ToString())) return;
         UltimoPedido = DateTime.Now;
-        lock (typeof(TesteRede)) { if ((DateTime.Now - ultimo).TotalSeconds < 2) return; ultimo = DateTime.Now; }
-        int mbps = Math.Min(300, (d[4] << 8) | d[5]), ms = Math.Min(2000, (d[6] << 8) | d[7]);
+        // v31: teto de 200 Mbps por 1,5 s (era 300 por 2 s); o TELAR nunca pede mais que 160 Mbps por 1,5 s
+        int mbps = Math.Min(200, (d[4] << 8) | d[5]), ms = Math.Min(1500, (d[6] << 8) | d[7]);
+        if (mbps <= 0 || ms <= 0) return;
         byte id0 = d[2], id1 = d[3];
         new Thread(() =>
         {
@@ -1137,7 +1462,7 @@ static class TesteRede
                 double dur = Math.Max(ms * 0.5, ultimoT - primeiro);
                 return new Resultado
                 {
-                    Ip = ip, Quando = DateTime.Now,
+                    Ip = ip, Quando = DateTime.Now, Pedido = mbps,
                     Mbps = bytes * 8.0 / (dur / 1000.0) / 1e6, // bits por segundo do primeiro ao último pacote
                     Perda = Math.Max(0, 100.0 * (total - recebidos) / total),
                     JitterMs = nJitter > 0 ? somaJitter / nJitter : 0
@@ -1246,8 +1571,31 @@ static class Tela
 static class Motor
 {
     public const string Usuario = "telar";
-    // senha interna do motor: fica junto do motor (gravada só como administrador, lida pelo TELAR de qualquer usuário)
+    // senha interna do motor: fica junto do motor (gravada só como administrador).
+    // v31: lida só pelas contas do Windows que usam o TELAR neste PC (ver ProtegerSegredos), não mais por qualquer usuário
     static string ArqSenha { get { return Path.Combine(App.MotorDir, "config", "telar.key"); } }
+    // v31: resumo da instalação do motor, para a janela mostrar. Fica numa pasta onde só administrador grava; antes o lado
+    // administrador gravava na pasta temporária do usuário (%TEMP%), onde outro programa podia pôr um atalho no lugar do
+    // arquivo e fazer o lado administrador escrever por cima de um arquivo do sistema
+    public static string ArqResumo { get { return Path.Combine(App.ProgramFiles, "TELAR", "instalacao.txt"); } }
+    // a conta do Windows que está usando o TELAR, para o lado administrador liberar a senha interna só para ela
+    public static string ArgConta()
+    {
+        try { return " --sid " + System.Security.Principal.WindowsIdentity.GetCurrent().User.Value; } catch { return ""; }
+    }
+    static string ContaDoPedido()
+    {
+        var a = Environment.GetCommandLineArgs();
+        int i = Array.IndexOf(a, "--sid");
+        return i >= 0 && i + 1 < a.Length ? a[i + 1] : "";
+    }
+    // PC que só recebe acesso remoto (instalado pelo TELAR-Acesso-Remoto.exe, sem PC da TV em casa).
+    // Instalações antigas não têm a marca "forte.remoto": lá vale a chave que o instalador remoto sempre deixou no config.ini
+    public static bool SoAcessoRemoto(Config cfg)
+    {
+        string r = cfg.Get("forte.remoto");
+        return r == "1" || (r == "" && cfg.Tem("forte.ligarTailscale"));
+    }
 
     public static bool Instalado { get { return File.Exists(App.MotorExe); } }
     public static bool Configurado { get { return File.Exists(ArqSenha) || File.Exists(Path.Combine(App.Pasta, "motor.dat")); } }
@@ -1273,9 +1621,10 @@ static class Motor
     {
         if (!Instalado) { log("O motor não está instalado. Rode o TELAR-Setup.exe de novo."); return false; }
         log("Ajustando o motor (o Windows vai pedir permissão de administrador)...");
+        var comecou = DateTime.UtcNow;
         try
         {
-            var psi = new ProcessStartInfo(Application.ExecutablePath, "--instalar-forte") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
+            var psi = new ProcessStartInfo(Application.ExecutablePath, "--instalar-forte" + ArgConta()) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
             using (var p = Process.Start(psi))
             {
                 while (!p.HasExited) { Application.DoEvents(); Thread.Sleep(100); }
@@ -1283,8 +1632,8 @@ static class Motor
             }
         }
         catch { log("  Permissão negada. Clique de novo e aceite o pedido do Windows."); return false; }
-        string resumo = Path.Combine(Path.GetTempPath(), "telar-motor.txt");
-        if (File.Exists(resumo)) foreach (var l in File.ReadAllLines(resumo)) log("  " + l);
+        // só mostra o resumo desta vez (um resumo antigo ficaria na tela se a instalação nem chegou a rodar)
+        try { if (File.Exists(ArqResumo) && File.GetLastWriteTimeUtc(ArqResumo) >= comecou.AddSeconds(-2)) foreach (var l in File.ReadAllLines(ArqResumo)) log("  " + l); } catch { }
         return Ligado;
     }
 
@@ -1311,6 +1660,8 @@ static class Motor
 
             string gpus = Placas();
             var ajustes = AjustesDesejados(gpus);
+            // v31: sobra de instalações antigas, que gravavam o resumo na pasta temporária do usuário
+            try { File.Delete(Path.Combine(Path.GetTempPath(), "telar-motor.txt")); } catch { }
             resumo.Add(gpus.Contains("NVIDIA") ? "Placa: NVIDIA (NVENC, latência mínima)" : gpus.Contains("Radeon") || gpus.Contains("AMD") ? "Placa: AMD (AMF, ultra baixa latência)" : "Placa: Intel (QuickSync)");
 
             // o motor precisa estar parado de vez: se ainda estiver fechando, ele regrava o estado com a senha antiga
@@ -1320,21 +1671,20 @@ static class Motor
             var linhas = File.Exists(App.MotorConf) ? File.ReadAllLines(App.MotorConf).ToList() : new List<string>();
             var chaves = new HashSet<string>(ajustes.Select(p => p.Key));
             linhas = linhas.Where(l => { int i = l.IndexOf('='); return i < 0 || !chaves.Contains(l.Substring(0, i).Trim()); }).ToList();
-            linhas.AddRange(ajustes.Select(p => p.Key + " = " + p.Value));
+            // valor null = o ajuste não deve existir (fica o padrão do motor)
+            linhas.AddRange(ajustes.Where(p => p.Value != null).Select(p => p.Key + " = " + p.Value));
             File.WriteAllLines(App.MotorConf, linhas.ToArray(), new UTF8Encoding(false));
 
             GravarSenha(senha);
+            ProtegerSegredos();
 
-            string fw = "\"" + App.MotorExe + "\"";
-            Util.RodarCodigo("netsh", "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
-            Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=tcp program=" + fw + " enable=yes", 20000);
-            Util.RodarCodigo("netsh", "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=udp program=" + fw + " enable=yes", 20000);
-            Microfone.LiberarFirewall();
-            resumo.Add("Firewall liberado para o motor e o microfone");
+            RegrasFirewall();
+            try { File.WriteAllText(MarcaSeguranca, DateTime.Now.ToString("s")); } catch { }
+            resumo.Add("Firewall liberado para o motor e o microfone (só rede de casa e Tailscale)");
 
             // driver de controle virtual (Xbox/PS) para os controles ligados no PC da TV
             string driver = Path.Combine(Path.GetDirectoryName(App.MotorDir), "drivers", "ViGEmBus.exe");
-            bool temDriver = Util.Rodar("sc", "query ViGEmBus", 10000).Contains("ViGEmBus");
+            bool temDriver = Util.Rodar(Sis.Sc, "query ViGEmBus", 10000).Contains("ViGEmBus");
             if (!temDriver && File.Exists(driver))
             {
                 int c = Util.RodarCodigo(driver, "/exenoui /qn /norestart", 5 * 60 * 1000);
@@ -1345,16 +1695,18 @@ static class Motor
             // monitor virtual: com o monitor desligado no botão a TV continua recebendo imagem
             resumo.Add(MonitorVirtual.InstalarAdmin());
 
-            Util.RodarCodigo("powercfg", "/change standby-timeout-ac 0", 10000);
-            Util.RodarCodigo("powershell", "-NoProfile -Command \"Get-NetConnectionProfile | Where-Object NetworkCategory -ne 'DomainAuthenticated' | Set-NetConnectionProfile -NetworkCategory Private\"", 30000);
+            Util.RodarCodigo(Sis.Powercfg, "/change standby-timeout-ac 0", 10000);
+            // a rede de casa vira Privada; a do Tailscale NÃO (senão compartilhamento de arquivos e outros serviços do Windows
+            // ficariam abertos para os PCs dos amigos que entraram no seu Tailscale)
+            Util.RodarCodigo(Sis.PowerShell, "-NoProfile -NonInteractive -Command \"Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -ne 'DomainAuthenticated' -and $_.InterfaceAlias -notlike '*Tailscale*' } | Set-NetConnectionProfile -NetworkCategory Private\"", 30000);
             resumo.Add("PC Forte não entra mais em suspensão na tomada");
             resumo.Add("Rede marcada como Privada");
 
             // serviço que liga o motor junto com o Windows
             string svc = "\"" + Path.Combine(App.MotorDir, "tools", "sunshinesvc.exe") + "\"";
-            bool existe = Util.Rodar("sc", "query " + App.Servico, 10000).Contains(App.Servico);
-            Util.RodarCodigo("sc", (existe ? "config " : "create ") + App.Servico + " binPath= \"" + svc.Replace("\"", "\\\"") + "\" start= auto DisplayName= \"TELAR Motor\"", 20000);
-            Util.RodarCodigo("sc", "description " + App.Servico + " \"Transmite a tela, o áudio e recebe os controles do TELAR.\"", 10000);
+            bool existe = Util.Rodar(Sis.Sc, "query " + App.Servico, 10000).Contains(App.Servico);
+            Util.RodarCodigo(Sis.Sc, (existe ? "config " : "create ") + App.Servico + " binPath= \"" + svc.Replace("\"", "\\\"") + "\" start= auto DisplayName= \"TELAR Motor\"", 20000);
+            Util.RodarCodigo(Sis.Sc, "description " + App.Servico + " \"Transmite a tela, o áudio e recebe os controles do TELAR.\"", 10000);
             LigarMotor();
             // confere se a senha interna funciona; se o motor recusar, grava de novo com ele parado
             if (ConferirSenha() == HttpStatusCode.Unauthorized)
@@ -1363,13 +1715,15 @@ static class Motor
                 resumo.Add(ConferirSenha() == HttpStatusCode.OK ? "Senha interna regravada" : "Senha interna ainda recusada");
             }
             resumo.Add("Motor ligado");
-            File.WriteAllLines(Path.Combine(Path.GetTempPath(), "telar-motor.txt"), resumo.ToArray());
+            // a chave particular do motor nasce na primeira vez que ele liga: fecha de novo agora que ela existe
+            ProtegerSegredos();
+            File.WriteAllLines(ArqResumo, resumo.ToArray());
             return 0;
         }
         catch (Exception e)
         {
             resumo.Add("Erro: " + e.Message);
-            try { File.WriteAllLines(Path.Combine(Path.GetTempPath(), "telar-motor.txt"), resumo.ToArray()); } catch { }
+            try { File.WriteAllLines(ArqResumo, resumo.ToArray()); } catch { }
             return 1;
         }
     }
@@ -1386,17 +1740,39 @@ static class Motor
         return gpus;
     }
 
-    // ajustes do motor que o TELAR quer (os mesmos na instalação e na atualização automática)
+    // ajustes do motor que o TELAR quer (os mesmos na instalação e na atualização automática).
+    // Valor null = o ajuste não deve existir no arquivo do motor (fica o padrão dele)
     static List<KeyValuePair<string, string>> AjustesDesejados(string gpus)
+    {
+        var cfg = Config.Carregar();
+        return AjustesDesejados(gpus, SoAcessoRemoto(cfg), cfg.Get("forte.quadroMaior") == "1");
+    }
+    static List<KeyValuePair<string, string>> AjustesDesejados(string gpus, bool soRemoto, bool quadroMaior)
     {
         var a = new List<KeyValuePair<string, string>>();
         Action<string, string> A = (k, v) => a.Add(new KeyValuePair<string, string>(k, v));
-        if (gpus.Contains("NVIDIA")) { A("encoder", "nvenc"); A("nvenc_preset", "2"); A("nvenc_twopass", "quarter_res"); }
+        // v31 (revisão dos ajustes de imagem, conferidos no código do motor desta versão):
+        //  - NVIDIA: nvenc_preset 2 com twopass quarter_res é o ponto de menor atraso que ainda acerta o tamanho dos quadros;
+        //    presets mais altos gastam tempo de placa que em 1440p a 120 FPS vira quadro atrasado. Fica como está.
+        //  - AMD: CBR + "lowlatency_high_quality" + "quality" + VBAQ: medido neste PC (RX 6900 XT) em 1440p120: 5,1 ms de
+        //    codificação em média, com folga dentro dos 8,3 ms de cada quadro. Fica como está.
+        //  - Intel: veryfast mantém 120 FPS nas placas integradas; mais qualidade ali custa quadros. Fica como está.
+        //  - O motor limita CADA quadro a (taxa ÷ FPS pedido). Jogo a 65 FPS numa transmissão de 120 usa só ~65/120 da taxa
+        //    (é a conta dos 24,5 de 55 Mbps medidos na TV), e os quadros repetidos do minimum_fps_target não mudam esse teto.
+        //    "forte.quadroMaior=1" no config.ini do PC Forte é um TESTE, desligado de fábrica, que deixa o quadro passar do teto
+        //    (AMD: sem HRD, com limite de 1 Mbit por quadro; NVIDIA: teto dobrado). Pode dar mais perda no Wi-Fi: por isso
+        //    não vem ligado. Sem a chave o motor fica exatamente como na v30.
+        if (gpus.Contains("NVIDIA"))
+        {
+            A("encoder", "nvenc"); A("nvenc_preset", "2"); A("nvenc_twopass", "quarter_res");
+            A("nvenc_vbv_increase", quadroMaior ? "100" : null);
+        }
         else if (gpus.Contains("Radeon") || gpus.Contains("AMD"))
         {
             A("encoder", "amdvce"); A("amd_usage", "lowlatency_high_quality"); A("amd_rc", "cbr"); A("amd_quality", "quality"); A("amd_vbaq", "enabled");
             // segura o tamanho de cada quadro: troca brusca de cena não vira um quadro gigante sem proteção contra perda (engasgo no Wi-Fi)
-            A("amd_enforce_hrd", "enabled");
+            A("amd_enforce_hrd", quadroMaior ? "disabled" : "enabled");
+            A("amd_max_au_size", quadroMaior ? "1000000" : null);
         }
         else { A("encoder", "quicksync"); A("qsv_preset", "veryfast"); }
         // durante a transmissão a tela do PC Forte acompanha o FPS da TV (ex.: 144 Hz vira 120 Hz): os quadros saem
@@ -1408,11 +1784,22 @@ static class Motor
         // 120 quadros e, com só ~65 chegando, saía metade (medido na TV: 24,5 de 55 Mbps). O motor só repete quadros abaixo da
         // metade do FPS pedido (padrão 0 = 60). Com 120 ele completa os 120 com quadros repetidos, que quase não gastam taxa,
         // e a taxa que sobra vai para os quadros de verdade
-        A("minimum_fps_target", "120");
+        // v31: num PC que só recebe acesso remoto (a 60 FPS, pela internet) o 120 fazia o motor mandar ~60 quadros repetidos
+        // por segundo além dos 60 de verdade. Cada repetido sai como 3 pacotes cheios (1 de dados + 2 de correção de erro):
+        // ~2 Mbps com imagem em movimento e ~3,5 Mbps com a tela parada, tirados de uma internet que já é curta.
+        // Lá fica o padrão do motor (0 = metade do FPS pedido). No PC Forte de casa continua 120.
+        A("minimum_fps_target", soRemoto ? "0" : "120");
         A("dd_configuration_option", "verify_only"); A("dd_refresh_rate_option", "auto"); A("dd_config_revert_on_disconnect", "enabled");
         A("sunshine_name", "TELAR " + Environment.MachineName);
         A("system_tray", "disabled");
         A("origin_web_ui_allowed", "pc");
+        // v31: vídeo e áudio criptografados também na rede de casa (o padrão do motor manda aberto na rede local: qualquer
+        // aparelho no mesmo Wi-Fi podia gravar a tela, com processos e documentos do escritório). Custo quase zero:
+        // AES por hardware, menos de 1 ms por quadro
+        A("lan_encryption_mode", "1");
+        A("wan_encryption_mode", "1");
+        // o motor nunca abre porta no roteador sozinho: de fora, só pelo Tailscale
+        A("upnp", "disabled");
         return a;
     }
 
@@ -1424,10 +1811,11 @@ static class Motor
         var js = new System.Web.Script.Serialization.JavaScriptSerializer();
         var atual = js.Deserialize<Dictionary<string, object>>(Api("GET", null, "/api/config"));
         foreach (var k in new[] { "status", "platform", "version" }) atual.Remove(k);
-        var falta = AjustesDesejados(Placas()).Where(p => !atual.ContainsKey(p.Key) || Convert.ToString(atual[p.Key]) != p.Value).ToList();
+        var falta = AjustesDesejados(Placas()).Where(p => p.Value == null ? atual.ContainsKey(p.Key)
+            : !atual.ContainsKey(p.Key) || Convert.ToString(atual[p.Key], CultureInfo.InvariantCulture) != p.Value).ToList();
         // v28: aplica assim que ninguém estiver transmitindo (antes esperava o PC reiniciar, e o ajuste da v26 ficou horas sem valer)
         if (falta.Count == 0 || AlguemConectadoAgora()) return null;
-        foreach (var p in falta) atual[p.Key] = p.Value;
+        foreach (var p in falta) { if (p.Value == null) atual.Remove(p.Key); else atual[p.Key] = p.Value; }
         if (!Api("POST", js.Serialize(atual), "/api/config").Replace(" ", "").Contains("\"status\":true")) return null;
         try { Api("POST", "{}", "/api/restart"); } catch { } // o motor fecha a conexão ao reiniciar
         for (int i = 0; i < 40; i++) { Thread.Sleep(1000); try { Api("GET", null, "/api/config"); return "Motor do TELAR otimizado: imagem mais estável e 120 Hz certinho."; } catch { } }
@@ -1494,9 +1882,120 @@ static class Motor
     static void GravarSenha(string senha)
     {
         Util.RodarCodigo(App.MotorExe, "--creds " + Usuario + " " + senha, 30000);
+        // v31: o arquivo nasce vazio e já fechado (ProtegerSegredos); só depois recebe a senha. Antes ele era liberado para
+        // leitura de QUALQUER usuário e programa do PC, e quem tem essa senha manda no motor (que roda como sistema)
+        if (!File.Exists(ArqSenha)) File.WriteAllBytes(ArqSenha, new byte[0]);
+        ProtegerSegredos();
         File.WriteAllBytes(ArqSenha, ProtectedData.Protect(Encoding.UTF8.GetBytes(senha), null, DataProtectionScope.LocalMachine));
-        // a pasta config do motor só deixa administradores escreverem; libera leitura deste arquivo para os usuários
-        Util.RodarCodigo("icacls", "\"" + ArqSenha + "\" /grant *S-1-5-32-545:R", 10000);
+    }
+
+    // v31: fecha os arquivos sensíveis da pasta do motor. Precisa de administrador.
+    //  - telar.key (senha interna): só o sistema, os administradores e as contas do Windows que usam o TELAR neste PC
+    //  - cakey.pem (chave particular do motor) e sunshine_state.json (senha do motor embaralhada e aparelhos pareados):
+    //    só o sistema e os administradores; o TELAR não precisa ler nenhum dos dois
+    // O registro (sunshine.log), a configuração e o certificado público continuam legíveis: o TELAR lê os três sem administrador
+    static bool ContaValida(string sid) { return Regex.IsMatch(sid ?? "", @"^S-1-(5-21|12-1)(-\d{1,10}){4,7}$"); }
+    public static void ProtegerSegredos()
+    {
+        try
+        {
+            string pasta = Path.Combine(App.MotorDir, "config");
+            var contas = new List<string>();
+            if (ContaValida(ContaDoPedido())) contas.Add(ContaDoPedido());
+            try { string eu = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value; if (ContaValida(eu)) contas.Add(eu); } catch { }
+            // quem já tinha recebido leitura continua com ela (ex.: duas contas do Windows usando o TELAR no mesmo PC)
+            try
+            {
+                if (File.Exists(ArqSenha))
+                    foreach (System.Security.AccessControl.FileSystemAccessRule r in File.GetAccessControl(ArqSenha).GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
+                        if (r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && ContaValida(r.IdentityReference.Value)) contas.Add(r.IdentityReference.Value);
+            }
+            catch { }
+            Fechar(ArqSenha, contas.Distinct());
+            Fechar(Path.Combine(pasta, "credentials", "cakey.pem"), new string[0]);
+            Fechar(Path.Combine(pasta, "sunshine_state.json"), new string[0]);
+        }
+        catch (Exception e) { App.AnotarErro(e); }
+    }
+    // o arquivo deixa de herdar as permissões da pasta e passa a ter só estas
+    static void Fechar(string arq, IEnumerable<string> leitores)
+    {
+        if (!File.Exists(arq)) return;
+        var s = new System.Security.AccessControl.FileSecurity();
+        s.SetAccessRuleProtection(true, false);
+        foreach (var conta in new[] { System.Security.Principal.WellKnownSidType.LocalSystemSid, System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid })
+            s.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new System.Security.Principal.SecurityIdentifier(conta, null),
+                System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+        foreach (var l in leitores)
+            s.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new System.Security.Principal.SecurityIdentifier(l),
+                System.Security.AccessControl.FileSystemRights.Read, System.Security.AccessControl.AccessControlType.Allow));
+        File.SetAccessControl(arq, s);
+    }
+
+    // v31: o certificado apresentado em 127.0.0.1:47990 é o do motor deste PC? (o que está na pasta do motor, onde só
+    // administrador grava). Sem o arquivo (motor nunca ligou) não há o que comparar e vale a regra antiga
+    static byte[] certMotor; static DateTime certMotorDe; static readonly object certTrava = new object();
+    public static bool CertificadoDoMotor(System.Security.Cryptography.X509Certificates.X509Certificate cert)
+    {
+        try
+        {
+            string arq = Path.Combine(App.MotorDir, "config", "credentials", "cacert.pem");
+            if (!File.Exists(arq)) return true;
+            if (cert == null) return false;
+            byte[] esperado;
+            lock (certTrava)
+            {
+                var de = File.GetLastWriteTimeUtc(arq);
+                if (certMotor == null || de != certMotorDe)
+                {
+                    var m = Regex.Match(File.ReadAllText(arq), "-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\\s]+)-----END CERTIFICATE-----");
+                    if (!m.Success) return false;
+                    certMotor = Convert.FromBase64String(Regex.Replace(m.Groups[1].Value, "\\s+", ""));
+                    certMotorDe = de;
+                }
+                esperado = certMotor;
+            }
+            return esperado.SequenceEqual(cert.GetRawCertData());
+        }
+        catch { return false; }
+    }
+
+    // gravado (só administrador escreve na pasta do motor) quando o firewall restrito da v31 foi aplicado
+    public static string MarcaSeguranca { get { return Path.Combine(App.MotorDir, "config", "seg-v31.ok"); } }
+    // rede de casa (qualquer faixa privada, para casas com dois roteadores) e Tailscale (IPv4 e IPv6); nunca a internet aberta
+    public const string Origens = "localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fd7a:115c:a1e0::/48";
+    // v31: o motor só aceita conexão da rede de casa e do Tailscale. Antes a regra liberava o sunshine.exe para qualquer
+    // endereço: com o roteador abrindo porta sozinho (UPnP) ou um IPv6 público, o motor ficava exposto na internet.
+    // Precisa de administrador.
+    public static void RegrasFirewall()
+    {
+        string fw = "\"" + App.MotorExe + "\"";
+        const string origem = "remoteip=" + Origens;
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall delete rule name=\"TELAR Motor\"", 20000);
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=tcp program=" + fw + " " + origem + " enable=yes", 20000);
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall add rule name=\"TELAR Motor\" dir=in action=allow protocol=udp program=" + fw + " " + origem + " enable=yes", 20000);
+        // as regras que o Sunshine cria sozinho na instalação dele (nome "Sunshine") liberam para qualquer endereço: fora
+        Util.RodarCodigo(Sis.Netsh, "advfirewall firewall delete rule name=\"Sunshine\"", 20000);
+        Microfone.LiberarFirewall();
+    }
+
+    // --seguranca (como administrador, uma vez depois de atualizar para a v31): firewall restrito, senha e chave do motor
+    // fechadas, e rede do Tailscale de volta para Pública (as versões antigas marcavam todas as redes como Privadas).
+    // Atenção: o próprio Tailscale marca a rede dele como Particular de novo quando reconecta (está no código dele,
+    // setPrivateNetwork). Quem segura de verdade o que os amigos alcançam é a regra do firewall acima e a regra de acesso
+    // do Tailscale (fonte\tailscale-acl-telar.json, etiqueta tag:telar-amigo)
+    public static int AplicarSegurancaAdmin()
+    {
+        try
+        {
+            if (Instalado) RegrasFirewall(); else Microfone.LiberarFirewall();
+            // a senha interna e a chave particular do motor deixam de ser legíveis por qualquer usuário do PC
+            if (Instalado) ProtegerSegredos();
+            try { File.WriteAllText(MarcaSeguranca, DateTime.Now.ToString("s")); } catch { }
+            Util.RodarCodigo(Sis.PowerShell, "-NoProfile -NonInteractive -Command \"Get-NetConnectionProfile | Where-Object { $_.InterfaceAlias -like '*Tailscale*' } | Set-NetConnectionProfile -NetworkCategory Public\"", 30000);
+            return 0;
+        }
+        catch (Exception e) { App.AnotarErro(e); return 1; }
     }
 
     // espera o motor responder e diz se aceitou a senha (OK) ou recusou (Unauthorized)
@@ -1538,14 +2037,20 @@ static class Motor
 
     public static bool Desconectar(string uuid)
     {
-        try { return Api("POST", "{\"uuid\":\"" + uuid + "\"}", "/api/clients/unpair").Replace(" ", "").Contains("\"status\":true"); }
+        try { return Api("POST", "{\"uuid\":" + Json(uuid) + "}", "/api/clients/unpair").Replace(" ", "").Contains("\"status\":true"); }
         catch { return false; }
     }
+
+    // v31: texto dentro de um pedido ao motor, com aspas, barras e caracteres de controle escapados do jeito certo
+    // (antes só as aspas eram tiradas: um nome terminado em "\" quebrava o pedido)
+    static string Json(string texto) { return new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(texto ?? ""); }
 
     static string Api(string metodo, string corpoJson, string caminho)
     {
         var req = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:47990" + caminho);
-        req.Method = metodo; req.Timeout = 5000;
+        req.Method = metodo; req.Timeout = 5000; req.ReadWriteTimeout = 10000;
+        // v31: direto para este PC, sem passar por nenhum proxy configurado no Windows (o pedido leva a senha interna)
+        req.Proxy = null; req.AllowAutoRedirect = false;
         req.Headers["Authorization"] = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(Usuario + ":" + Senha()));
         // o motor bloqueia pedidos sem origem conhecida (proteção CSRF)
         req.Headers["Origin"] = "https://localhost:47990"; req.Referer = "https://localhost:47990/pin";
@@ -1618,10 +2123,43 @@ static class Motor
                     }
                     nome = (quem != "" ? quem : "PC de fora") + " (" + ip + ")";
                 }
+                else
+                {
+                    // v31: na rede de casa o PRIMEIRO aparelho (o PC da TV) continua entrando sozinho, sem código.
+                    // Um aparelho NOVO depois dele (visita no Wi-Fi, celular, notebook de outra pessoa) precisa de Aceitar
+                    // aqui uma vez: antes qualquer um no Wi-Fi ganhava controle total deste PC sem ninguém saber.
+                    // O aparelho aceito fica guardado pelo endereço E pela placa de rede (MAC): outro aparelho que pegue o
+                    // endereço do PC da TV (ele desligado, ou o roteador deu o endereço para outro) não entra no lugar dele.
+                    var cfg = Config.Carregar();
+                    string mac = Util.Mac(ip), macAntes = cfg.Get("mac." + ip);
+                    bool conhecido = cfg.Get("aceito." + ip) == "1" && (macAntes == "" || macAntes == mac);
+                    if (!conhecido)
+                    {
+                        string quem = null;
+                        // PC que só recebe acesso remoto (não tem PC da TV): ninguém da rede local entra sozinho, nem o primeiro
+                        if (SoAcessoRemoto(cfg)) quem = "Um aparelho desta rede (" + ip + ")";
+                        // rede marcada como Pública no Windows (hotel, café, faculdade), ou não deu para saber: sempre pergunta.
+                        // O instalador e o botão "Reparar motor" marcam a rede em que o PC está como Particular (a de casa);
+                        // rede em que o PC entrou depois disso o Windows deixa como Pública
+                        else if (Util.RedePublica(ip) != false) quem = "Um aparelho desta rede (" + ip + ")";
+                        else if (ListarAparelhos().Any(a => Util.RedeDeCasa(TelaForteIp(a[0])))) quem = "Um aparelho novo da rede de casa (" + ip + ")";
+                        if (quem != null)
+                        {
+                            if (recusados.Contains(id.Groups[1].Value)) continue;
+                            App.Anotar("pedido novo da rede local " + ip + (macAntes != "" && macAntes != mac ? " (a placa de rede mudou)" : ""));
+                            if (perguntar == null || !perguntar(ip, quem))
+                            {
+                                recusados.Add(id.Groups[1].Value); tentados.Add(id.Groups[1].Value);
+                                continue;
+                            }
+                        }
+                    }
+                    cfg = Config.Carregar(); cfg.Set("aceito." + ip, "1"); if (mac != "") cfg.Set("mac." + ip, mac); cfg.Salvar();
+                }
                 tentados.Add(id.Groups[1].Value);
                 try
                 {
-                    string txt = Api("POST", "{\"pairing_id\":\"" + id.Groups[1].Value + "\",\"pin\":\"" + pin + "\",\"name\":\"" + nome.Replace("\"", "") + "\"}");
+                    string txt = Api("POST", "{\"pairing_id\":" + Json(id.Groups[1].Value) + ",\"pin\":" + Json(pin) + ",\"name\":" + Json(nome) + "}");
                     if (txt.Replace(" ", "").Contains("\"status\":true")) algum = true;
                     if (Util.Tailscale(ip)) App.Anotar("  confirmado " + nome + ": " + txt.Trim());
                 }
@@ -1643,6 +2181,13 @@ static class Motor
         catch { return null; }
     }
 
+    // "PC da TV (192.168.3.20)" -> "192.168.3.20"
+    static string TelaForteIp(string nome)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(nome ?? "", @"\((\d+\.\d+\.\d+\.\d+)\)");
+        return m.Success ? m.Groups[1].Value : "";
+    }
+
     public static string LiberarPin(string pin, string nome)
     {
         try
@@ -1653,7 +2198,7 @@ static class Motor
             // pode haver pedidos antigos esperando; tenta o PIN do mais novo para o mais velho
             for (int i = ids.Count - 1; i >= 0; i--)
             {
-                string txt = Api("POST", "{\"pairing_id\":\"" + ids[i].Groups[1].Value + "\",\"pin\":\"" + pin + "\",\"name\":\"" + nome.Replace("\"", "") + "\"}");
+                string txt = Api("POST", "{\"pairing_id\":" + Json(ids[i].Groups[1].Value) + ",\"pin\":" + Json(pin) + ",\"name\":" + Json(nome) + "}");
                 if (txt.Replace(" ", "").Contains("\"status\":true")) return "";
             }
             return "PIN errado. Confira o número que aparece na TV.";
@@ -1851,7 +2396,11 @@ class TelaForte : Casca
             AjustarMotorSozinho();
             // monitor desligado no botão: liga o monitor virtual para a TV continuar recebendo imagem
             MonitorVirtual.Vigiar();
-            new Thread(() => { try { MonitorVirtual.InstalarSeFaltar(cfg); } catch (Exception e) { App.AnotarErro(e); } }) { IsBackground = true }.Start();
+            new Thread(() =>
+            {
+                try { MonitorVirtual.InstalarSeFaltar(cfg); } catch (Exception e) { App.AnotarErro(e); }
+                try { SegurancaSeFaltar(); } catch (Exception e) { App.AnotarErro(e); }
+            }) { IsBackground = true }.Start();
             // instalado pelo TELAR-Acesso-Remoto.exe: já liga o Tailscale e mostra o link para mandar a quem vai acessar
             if (cfg.Get("forte.ligarTailscale") == "1")
             {
@@ -1861,6 +2410,34 @@ class TelaForte : Casca
         };
         inicio.Start();
         EscutarOutraJanela();
+    }
+
+    // v31: PC Forte que veio de versão antiga pede o "Sim" do Windows uma vez para fechar o firewall do motor
+    // (só rede de casa e Tailscale). Recusou: tenta de novo no outro dia
+    void SegurancaSeFaltar()
+    {
+        if (File.Exists(Motor.MarcaSeguranca) || !Motor.Instalado) return;
+        DateTime ult;
+        if (DateTime.TryParse(cfg.Get("seg.tentou"), CultureInfo.InvariantCulture, DateTimeStyles.None, out ult) && (DateTime.Now - ult).TotalHours < 24) return;
+        cfg.Set("seg.tentou", DateTime.Now.ToString("s")); cfg.Salvar();
+        // avisa antes: um pedido de administrador que aparece do nada, sem explicação, parece vírus (e a pessoa clica em Não)
+        try
+        {
+            BeginInvoke((Action)(() => bandeja.ShowBalloonTip(15000, "TELAR: ajuste de segurança",
+                "O Windows vai pedir permissão uma vez. Clique em Sim: o TELAR passa a aceitar conexões só da rede de casa e do Tailscale.", ToolTipIcon.Info)));
+            Thread.Sleep(2500);
+        }
+        catch { }
+        try
+        {
+            using (var p = Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--seguranca" + Motor.ArgConta()) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden }))
+            {
+                if (p == null) return;
+                p.WaitForExit(2 * 60 * 1000);
+                if (p.HasExited && p.ExitCode == 0) { App.Anotar("segurança v31: firewall do motor restrito à rede de casa e ao Tailscale; senha e chave do motor fechadas"); }
+            }
+        }
+        catch { App.Anotar("segurança v31: o Windows não deu permissão (tenta de novo amanhã)"); }
     }
 
     // aberto pelo Windows (--minimizado): fica só perto do relógio, sem janela e sem botão na barra de tarefas
@@ -2017,7 +2594,7 @@ class TelaForte : Casca
                         fora.Add(new[] { ipf, ap != "" ? ap + " (" + host + ")" : host, on ? "1" : "0" });
                     }
                 }
-                bool controle = Util.Rodar("sc", "query ViGEmBus", 5000).Contains("ViGEmBus");
+                bool controle = Util.Rodar(Sis.Sc, "query ViGEmBus", 5000).Contains("ViGEmBus");
                 var ligados = new Dictionary<string, bool>();
                 foreach (var a in lista) { string ip = IpDoNome(a[0]); if (ip != "") ligados[a[1]] = Util.Ligado(ip); }
                 if (IsDisposed || !IsHandleCreated) return;
@@ -2212,7 +2789,7 @@ static class MonitorVirtual
                     {
                         var ids = o["HardwareID"] as string[];
                         if (ids != null && ids.Length > 1 && ids[0].Length == 1)
-                            Util.RodarCodigo("pnputil", "/remove-device \"" + o["DeviceID"] + "\"", 30000);
+                            Util.RodarCodigo(Sis.Pnputil, "/remove-device \"" + o["DeviceID"] + "\"", 30000);
                     }
             }
             catch { }
@@ -2242,7 +2819,8 @@ static class MonitorVirtual
         // o mesmo "Sim" do Windows também libera o microfone do PC da TV no firewall
         try { Microfone.LiberarFirewall(); } catch { }
         string r = InstalarAdmin();
-        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "telar-tela.txt"), r); } catch { }
+        // v31: não grava mais o resultado na pasta temporária do usuário (ninguém lia esse arquivo, e gravar ali como
+        // administrador deixava outro programa apontar a gravação para um arquivo do sistema)
         // o monitor virtual acabou de aparecer ligado: se o monitor de verdade está ligado, tira o virtual da área de trabalho
         try { Ajustar(); } catch { }
         return r.Contains("instalado") ? 0 : 1;
@@ -2258,7 +2836,7 @@ static class MonitorVirtual
         try
         {
             using (var p = Process.Start(new ProcessStartInfo(Path.Combine(App.PastaPrograma, "TELAR.exe"), "--instalar-tela") { UseShellExecute = true, Verb = "runas" }))
-                p.WaitForExit(5 * 60 * 1000);
+                if (p != null) p.WaitForExit(5 * 60 * 1000);
             App.Anotar("monitor virtual: " + (Instalada() ? "instalado" : "não instalou"));
         }
         catch { App.Anotar("monitor virtual: o Windows não deu permissão"); }
@@ -2273,7 +2851,7 @@ static class MonitorVirtual
                 {
                     var ids = o["HardwareID"] as string[];
                     if (ids != null && ids.Any(i => i.Equals(HwId, StringComparison.OrdinalIgnoreCase)))
-                        Util.RodarCodigo("pnputil", "/remove-device \"" + o["DeviceID"] + "\"", 30000);
+                        Util.RodarCodigo(Sis.Pnputil, "/remove-device \"" + o["DeviceID"] + "\"", 30000);
                 }
         }
         catch { }

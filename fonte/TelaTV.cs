@@ -36,6 +36,8 @@ class TelaTV : Casca
     DateTime ultimaCompleta = DateTime.MinValue;
     Process jogo; // receptor aberto: enquanto joga, o TELAR fica quieto para não roubar rede nem processador
     DateTime inicioJogo;
+    // v31: reconexão automática quando a internet/Wi-Fi derruba a transmissão (até 3 vezes em 10 minutos)
+    readonly List<DateTime> reconexoes = new List<DateTime>();
     string desenhado = "";
 
     static readonly Color Fundo = Cores.Fundo;
@@ -81,8 +83,11 @@ class TelaTV : Casca
         {
             var x = s.Split('|');
             if (x.Length < 2) continue;
+            // v31: só entra na lista o que é endereço de verdade (o que vem do config.ini vai parar na linha de comando do receptor)
+            string ipSalvo = Util.IpLimpo(x[0]);
+            if (ipSalvo == null || lista.Any(p => p.Ip == ipSalvo)) continue;
             long ult = 0; if (x.Length > 4) long.TryParse(x[4], out ult);
-            lista.Add(new PcInfo { Ip = x[0], Nome = x[1], Pareado = x.Length > 2 && x[2] == "1", Favorito = x.Length > 3 && x[3] == "1", Ultimo = ult });
+            lista.Add(new PcInfo { Ip = ipSalvo, Nome = Util.NomeLimpo(x[1], ipSalvo), Pareado = x.Length > 2 && x[2] == "1", Favorito = x.Length > 3 && x[3] == "1", Ultimo = ult });
         }
 
         AbaMudou += delegate { Redesenhar(); };
@@ -93,16 +98,16 @@ class TelaTV : Casca
         var argsTv = Environment.GetCommandLineArgs().ToList();
         if (argsTv.Contains("--acessar")) Shown += delegate { EscolherAba(3); };
         int iIp = argsTv.IndexOf("--ip");
-        if (iIp >= 0 && iIp + 1 < argsTv.Count && Util.Confiavel(argsTv[iIp + 1]))
+        string ipDireto = iIp >= 0 && iIp + 1 < argsTv.Count ? Util.IpLimpo(argsTv[iIp + 1]) : null;
+        if (ipDireto != null && Util.Confiavel(ipDireto))
         {
-            string ipDireto = argsTv[iIp + 1];
             Shown += delegate
             {
                 var pc = lista.FirstOrDefault(p => p.Ip == ipDireto);
                 if (pc == null)
                 {
                     string ap = Config.Carregar().Get("apelido." + ipDireto), host = Util.NomeTailscale(ipDireto);
-                    pc = new PcInfo { Ip = ipDireto, Nome = ap != "" ? ap + " (" + host + ")" : (host != "" ? host : ipDireto) };
+                    pc = new PcInfo { Ip = ipDireto, Nome = Util.NomeLimpo(ap != "" ? ap + " (" + host + ")" : (host != "" ? host : ipDireto), ipDireto) };
                     lista.Add(pc); Salvar();
                 }
                 AbrirPC(pc, "Desktop", false);
@@ -136,13 +141,29 @@ class TelaTV : Casca
         if (MessageBox.Show(this, "Para acessar outro PC falta o receptor do TELAR.\n\nBaixar e instalar agora? (uns 80 MB; o Windows pede permissão)", "TELAR", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         Aviso("Baixando o TELAR completo...", Cores.Laranja);
         string papel = cfg.Get("papel") == "forte" ? "--forte" : "--tv";
+        // PC que só recebe acesso remoto continua sendo isso depois de reinstalar
+        if (papel == "--forte" && Motor.SoAcessoRemoto(cfg)) papel += " --remoto";
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try
             {
                 string arq = Path.Combine(Path.GetTempPath(), "TELAR-Setup.exe");
                 using (var w = new System.Net.WebClient()) w.DownloadFile("https://github.com/justinocosta007/telar/releases/latest/download/TELAR-Setup.exe", arq);
-                Process.Start(new ProcessStartInfo(arq, papel) { UseShellExecute = true, Verb = "runas" });
+                // v31: só roda como administrador o instalador que bate com a assinatura publicada.
+                // O arquivo fica aberto (ninguém troca, apaga nem renomeia) da conferência até o instalador abrir: antes sobrava
+                // um instante entre conferir e rodar em que outro programa podia trocar o arquivo já conferido por outro
+                bool confere;
+                using (var travado = new FileStream(arq, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    confere = Atualizacao.InstaladorConfere(travado);
+                    if (confere) using (Process.Start(new ProcessStartInfo(arq, papel) { UseShellExecute = true, Verb = "runas" })) { }
+                }
+                if (!confere)
+                {
+                    try { File.Delete(arq); } catch { }
+                    BeginInvoke((Action)(() => Aviso("O instalador baixado não confere com a assinatura do TELAR. Não instalei (segurança). Baixe pelo site oficial.", Cores.Vermelho)));
+                    return;
+                }
                 BeginInvoke((Action)(() => Close()));
             }
             catch (Exception e) { App.AnotarErro(e); try { BeginInvoke((Action)(() => Aviso("Não consegui baixar: " + e.Message, Cores.Vermelho))); } catch { } }
@@ -154,7 +175,8 @@ class TelaTV : Casca
 
     void Salvar()
     {
-        cfg.Set("tv.pcs", string.Join(";", lista.Select(p => p.Ip + "|" + (p.Nome ?? p.Ip).Replace("|", " ").Replace(";", " ") + "|" + (p.Pareado ? "1" : "0") + "|" + (p.Favorito ? "1" : "0") + "|" + p.Ultimo).ToArray()));
+        // v31: endereço e nome limpos (o nome vem do outro PC pela rede: sem quebra de linha nem os separadores da lista)
+        cfg.Set("tv.pcs", string.Join(";", lista.Where(p => Util.IpLimpo(p.Ip) != null).Select(p => Util.IpLimpo(p.Ip) + "|" + Util.NomeLimpo(p.Nome, p.Ip) + "|" + (p.Pareado ? "1" : "0") + "|" + (p.Favorito ? "1" : "0") + "|" + p.Ultimo).ToArray()));
         cfg.Salvar();
     }
 
@@ -305,10 +327,11 @@ class TelaTV : Casca
                     foreach (var a in achados)
                     {
                         var x = a.Split('|');
+                        if (x.Length < 2) continue;
                         var pc = lista.FirstOrDefault(p => p.Ip == x[0]);
                         if (pc == null) { pc = new PcInfo { Ip = x[0] }; lista.Add(pc); }
                         string apelido = apelidos.Get("apelido." + x[0]);
-                        pc.Nome = apelido != "" ? apelido + " (" + x[1] + ")" : x[1]; pc.Online = true; pc.Ligado = true;
+                        pc.Nome = Util.NomeLimpo(apelido != "" ? apelido + " (" + x[1] + ")" : x[1], x[0]); pc.Online = true; pc.Ligado = true;
                     }
                     Salvar();
                     Redesenhar();
@@ -329,6 +352,11 @@ class TelaTV : Casca
     void ConectarEndereco(string endereco, bool jogar)
     {
         if (endereco == "") { Aviso("Digite o endereço do PC Forte (ex.: 192.168.0.10) e aperte Enter.", Cores.Laranja); return; }
+        // v31: só aceita endereço de verdade (números e pontos). Antes qualquer texto digitado era guardado na lista
+        string limpo = Util.IpLimpo(endereco);
+        if (limpo == null) { Aviso("Esse não é um endereço válido. Digite só os números e os pontos, como aparece no TELAR do PC Forte (ex.: 192.168.0.10 ou 100.80.1.2).", Cores.Vermelho); return; }
+        if (!Util.Confiavel(limpo)) { Aviso("O TELAR conecta a PCs da sua rede de casa ou do seu Tailscale (endereço 100.x).", Cores.Vermelho); return; }
+        endereco = limpo;
         var pc = lista.FirstOrDefault(p => p.Ip == endereco);
         if (pc == null) { pc = new PcInfo { Ip = endereco, Nome = endereco }; lista.Add(pc); }
         Salvar(); Redesenhar();
@@ -341,7 +369,8 @@ class TelaTV : Casca
         if (pc.Ocupado) return;
         var aberto = ReceptorTransmitindo();
         if (aberto != null) { TrazerParaFrente(aberto); Aviso("A transmissão já está aberta.   Ctrl+Alt+Shift+Q fecha.", Cores.Laranja); return; }
-        if (!Util.Confiavel(pc.Ip)) { Aviso("O TELAR conecta a PCs da sua rede de casa ou do seu Tailscale (endereço 100.x).", Cores.Vermelho); return; }
+        if (Util.IpLimpo(pc.Ip) == null || !Util.Confiavel(pc.Ip)) { Aviso("O TELAR conecta a PCs da sua rede de casa ou do seu Tailscale (endereço 100.x).", Cores.Vermelho); return; }
+        pc.Ip = Util.IpLimpo(pc.Ip);
         pc.Ocupado = true; Redesenhar();
         Aviso(Util.Tailscale(pc.Ip) && !pc.Pareado ? "Conectando a " + pc.Nome + "... na primeira vez a pessoa precisa clicar em Aceitar no computador dela (até 2 minutos)." : "Conectando a " + pc.Nome + "...", Cores.Laranja);
         ThreadPool.QueueUserWorkItem(_ =>
@@ -356,6 +385,14 @@ class TelaTV : Casca
             {
                 BeginInvoke((Action)(() => Aviso("Medindo o Wi-Fi até " + pc.Nome + "...", Cores.Laranja)));
                 Medicao = TesteRede.Medir(pc.Ip, 160, 1000);
+            }
+            // v31: de outra cidade também mede a internet de verdade (o upload da casa de lá é o limite) antes de escolher a taxa.
+            // Pelo servidor intermediário (DERP) não mede: lá a taxa já fica baixa de propósito
+            else if (c == 0 && Util.Tailscale(pc.Ip) && !Util.TailscaleIntermediario(pc.Ip))
+            {
+                BeginInvoke((Action)(() => Aviso("Medindo a internet até " + pc.Nome + "...", Cores.Laranja)));
+                Medicao = TesteRede.Medir(pc.Ip, SondaFora, 1000);
+                if (Medicao != null) App.Anotar("internet até " + pc.Ip + ": " + Medicao);
             }
             if (IsDisposed || !IsHandleCreated) return;
             try
@@ -416,8 +453,10 @@ class TelaTV : Casca
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(App.ClienteExe) };
             using (var p = Process.Start(psi))
             {
-                p.ErrorDataReceived += delegate { }; p.BeginErrorReadLine();
-                p.StandardOutput.ReadToEnd();
+                // v31: as duas saídas são lidas em segundo plano. Antes a leitura esperava o receptor fechar a saída ANTES de
+                // começar a contar os 20 s: com o receptor travado (PC Forte sumiu no meio), o "Conectando..." nunca acabava
+                p.OutputDataReceived += delegate { }; p.ErrorDataReceived += delegate { };
+                p.BeginOutputReadLine(); p.BeginErrorReadLine();
                 if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return -999; }
                 return p.ExitCode;
             }
@@ -457,6 +496,41 @@ class TelaTV : Casca
                 // Wi-Fi de casa com taxa automática: aprende a taxa da próxima vez com as perdas desta
                 if (resumo != null && plano.Wifi && !plano.Fora && G("bitrate", "auto") == "auto")
                     try { WifiAprendeu(cfg, plano.Kbps, double.Parse(resumo[2], CultureInfo.InvariantCulture), (DateTime.Now - desde).TotalMinutes); } catch { }
+                // v31: de outra cidade também aprende a taxa que a internet aguentou (por PC)
+                if (resumo != null && plano.Fora && G("bitrate", "auto") == "auto")
+                    try { ForaAprendeu(cfg, pc.Ip, plano.Kbps, double.Parse(resumo[2], CultureInfo.InvariantCulture), (DateTime.Now - desde).TotalMinutes); } catch { }
+                // v31: e aprende se aquele PC manda quadros repetidos (chegaram bem mais quadros do que os pedidos).
+                // Os repetidos gastam ~2 Mbps da internet por fora da taxa do vídeo: da próxima vez a taxa já desconta isso
+                if (resumo != null && plano.Fora && (DateTime.Now - desde).TotalMinutes >= 1)
+                    try
+                    {
+                        double chegou = double.Parse(resumo[4], CultureInfo.InvariantCulture), pedido = double.Parse(resumo[5], CultureInfo.InvariantCulture);
+                        if (chegou > 0 && pedido > 0) { cfg.Set("tv.foraRepete." + pc.Ip, chegou > pedido * 1.3 ? "1" : "0"); cfg.Salvar(); }
+                    }
+                    catch { }
+                // v31: a transmissão caiu pela rede (não foi você que saiu)? reconecta sozinho
+                bool caiu = (DateTime.Now - desde).TotalSeconds > 20 && B("reconectar", true) && CaiuPelaRede(desde);
+                if (caiu)
+                {
+                    lock (reconexoes) { reconexoes.RemoveAll(t => (DateTime.Now - t).TotalMinutes > 10); caiu = reconexoes.Count < 3; if (caiu) reconexoes.Add(DateTime.Now); }
+                }
+                if (caiu)
+                {
+                    App.Anotar("transmissão com " + pc.Ip + " caiu pela rede: reconectando");
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            jogo = null;
+                            Aviso("A conexão com " + pc.Nome + " caiu. Reconectando sozinho...", Cores.Laranja);
+                            var t = new System.Windows.Forms.Timer { Interval = 2000 };
+                            t.Tick += delegate { t.Stop(); t.Dispose(); if (!IsDisposed && jogo == null) AbrirPC(pc, app, false); };
+                            t.Start();
+                        }));
+                    }
+                    catch { }
+                    return;
+                }
                 try
                 {
                     BeginInvoke((Action)(() =>
@@ -487,7 +561,8 @@ class TelaTV : Casca
     }
 
     // o receptor grava um registro na pasta dele cada vez que abre; o da transmissão diz a resolução e os FPS que
-    // chegaram aqui de verdade e quantos quadros se perderam. Devolve { texto, "1" se ficou bom }.
+    // chegaram aqui de verdade e quantos quadros se perderam.
+    // Devolve { texto, "1" se ficou bom, % perdida na rede, linha do histórico, FPS que chegaram, FPS pedidos }.
     static string[] ResumoUltimaTransmissao(DateTime desde)
     {
         try
@@ -514,9 +589,18 @@ class TelaTV : Casca
                        lat = N(@"Average network latency: (\d+) ms"), varLat = N(@"Average network latency: \d+ ms \(variance: ([\d.]+) ms\)"),
                        dec = N(@"Average decoding time: ([\d.]+) ms"), fila = N(@"Average frame queue delay: ([\d.]+) ms"),
                        rend = N(@"Average rendering time \(including monitor V-sync latency\): ([\d.]+) ms");
-                int pedido = int.Parse(v.Groups[3].Value);
+                int pedido;
+                if (!int.TryParse(v.Groups[3].Value, out pedido) || pedido <= 0) continue;
                 Func<double, string, string, string> M = (x, fmt, un) => x >= 0 ? x.ToString(fmt) + un : "indisponível";
-                string s = "Última transmissão: " + v.Groups[1].Value + "x" + v.Groups[2].Value + " a " + (fps >= 0 ? fps.ToString("0") : "?") + " de " + pedido + " FPS";
+                // v31: PC Forte com "minimum_fps_target 120" numa transmissão de 60 FPS manda ~60 quadros REPETIDOS por segundo
+                // além dos 60 de verdade. O receptor joga fora o que passa do pedido e conta isso como "perdido por jitter"
+                // (~50%), mas não faltou imagem nenhuma: são cópias do quadro anterior. Tira essa parte da conta, senão toda
+                // transmissão de fora aparecia como ruim e com o conselho errado de desligar a V-Sync
+                double repetidos = chegou > pedido * 1.15 ? (chegou - pedido) / chegou * 100 : 0;
+                double ritmoBruto = ritmo;
+                if (ritmo >= 0 && repetidos > 0) ritmo = Math.Max(0, ritmo - repetidos);
+                // com quadros repetidos a tela pode ter mostrado mais quadros do que os pedidos: os de verdade são no máximo os pedidos
+                string s = "Última transmissão: " + v.Groups[1].Value + "x" + v.Groups[2].Value + " a " + (fps >= 0 ? (repetidos > 0 ? Math.Min(fps, pedido) : fps).ToString("0") : "?") + " de " + pedido + " FPS";
                 double perdidos = Math.Max(0, rede) + Math.Max(0, ritmo);
                 if (rede >= 0) s += "  ·  quadros perdidos " + perdidos.ToString("0.0") + "%";
                 if (lat >= 0) s += "  ·  rede " + lat.ToString("0") + " ms";
@@ -540,18 +624,50 @@ class TelaTV : Casca
                 string linha = DateTime.Now.ToString("dd/MM HH:mm") + " | " + v.Groups[1].Value + "x" + v.Groups[2].Value + " pedido " + pedido + " FPS" +
                     " | recebido " + M(chegou, "0.0", "") + " · decodificado " + M(decFps, "0.0", "") + " · mostrado " + M(fps, "0.0", "") + " FPS" +
                     " | perdidos rede " + M(rede, "0.00", "%") + " · jitter " + M(ritmo, "0.00", "%") +
+                    (repetidos > 0 ? " (o receptor contou " + M(ritmoBruto, "0.0", "%") + ", mas ~" + repetidos.ToString("0") + "% eram quadros repetidos pelo PC Forte, que não fazem falta)" : "") +
                     " | PC Forte (captura+codificação) " + M(host, "0.0", " ms") + " · rede " + M(lat, "0", " ms") + " (variação " + M(varLat, "0", " ms") + ")" +
                     " · decodificação " + M(dec, "0.00", " ms") + " · fila " + M(fila, "0.00", " ms") + " · tela " + M(rend, "0.00", " ms") +
                     " | total " + (temTudo ? total.ToString("0.0") + " ms (soma das etapas medidas)" : "indisponível") +
                     (Medicao != null && (DateTime.Now - Medicao.Quando).TotalHours < 3 ? " | teste de rede: " + Medicao : "") +
                     (bom ? " | OK" : " | " + gargalo);
                 // para aprender a taxa do Wi-Fi conta só a perda da rede (o descarte da tela não é culpa do Wi-Fi)
-                return new[] { s, bom ? "1" : "0", rede >= 0 ? rede.ToString(CultureInfo.InvariantCulture) : "-1", linha.Replace("\n", " ").Replace("¦", "|") };
+                return new[] { s, bom ? "1" : "0", rede >= 0 ? rede.ToString(CultureInfo.InvariantCulture) : "-1", linha.Replace("\n", " ").Replace("¦", "|"),
+                    chegou.ToString(CultureInfo.InvariantCulture), pedido.ToString() };
             }
         }
         catch { }
         return null;
     }
+
+    // o registro do receptor desta transmissão mostra queda pela rede? ("Connection terminated" aparece quando a
+    // conexão morre sozinha; quando você sai com Ctrl+Alt+Shift+Q ele não aparece)
+    static bool CaiuPelaRede(DateTime desde)
+    {
+        try
+        {
+            var f = new DirectoryInfo(Path.GetDirectoryName(App.ClienteExe)).GetFiles("Moonlight-*.log").OrderByDescending(x => x.LastWriteTime).FirstOrDefault();
+            if (f == null || f.LastWriteTime < desde.AddSeconds(-5)) return false;
+            string txt;
+            using (var fs = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var r = new StreamReader(fs)) txt = r.ReadToEnd();
+            return txt.Contains("Connection terminated") || txt.Contains("Terminating connection due to lack");
+        }
+        catch { return false; }
+    }
+
+    // de outra cidade: guarda por PC a taxa que a internet aguentou (sobe 10% sem perdas, desce 25% com perdas)
+    public static void ForaAprendeu(Config cfg, string ip, int kbpsUsado, double perdidos, double minutos)
+    {
+        if (kbpsUsado <= 0 || perdidos < 0) return;
+        int novo = kbpsUsado;
+        if (perdidos >= 1.5) novo = (int)(kbpsUsado * 0.75);
+        else if (perdidos < 0.3 && minutos >= 2) novo = (int)(kbpsUsado * 1.1);
+        // v31: o piso desce de 5 para 2 Mbps: numa internet fraca a taxa aprendida precisa poder ficar abaixo de 5
+        novo = Math.Max(2000, Math.Min(40000, novo)) / 1000 * 1000;
+        cfg.Set("tv.foraAprendido." + ip, novo.ToString()); cfg.Salvar();
+    }
+    // taxa (Mbps) do teste de internet feito antes de abrir um PC de outra cidade
+    const int SondaFora = 50;
 
     // ---------------- plano de transmissão ----------------
     public class PlanoTx { public int Largura, Altura, Fps, Kbps; public bool Fora, Wifi; public string Aviso = ""; }
@@ -569,7 +685,13 @@ class TelaTV : Casca
     {
         Func<string, string, string> G = (k, d) => { string v = cfg.Get("tv." + k); return v == "" ? d : v; };
         var p = new PlanoTx { Fora = Util.Tailscale(ip) && G("foraAuto", "1") == "1", Wifi = wifi };
-        string res = G("res", "auto"), fps = G("fps", "auto");
+        string res = G("res", "auto"), fps = G("fps", "auto"), br = G("bitrate", "auto");
+        // v31: valor estranho no config.ini (arquivo mexido à mão ou estragado) volta para o automático em vez de
+        // derrubar o TELAR com erro na hora de abrir a transmissão
+        int n;
+        if (res != "auto" && (!int.TryParse(res, out n) || (n != 720 && n != 1080 && n != 1440 && n != 2160))) res = "auto";
+        if (fps != "auto" && (!int.TryParse(fps, out n) || n < 10 || n > 480)) fps = "auto";
+        if (br != "auto" && (!int.TryParse(br, out n) || n < 500 || n > 500000)) br = "auto";
         // em casa o automático manda sempre Quad HD 1440p (a resolução nativa do PC Forte: sem reduzir a imagem lá
         // e ampliar de novo aqui, que é o que deixava borrado); num PC da TV bem simples vai a 60 FPS
         bool so60 = !p.Fora && PcFraco;
@@ -592,6 +714,31 @@ class TelaTV : Casca
         int auto = BitrateAuto(p.Altura, p.Fps, p.Fora);
         // sem ligação direta, o Tailscale passa por um servidor intermediário, que aguenta menos: taxa menor para não travar
         if (p.Fora && Util.TailscaleIntermediario(ip)) { auto = Math.Min(auto, 8000); p.Aviso = "internet sem ligação direta: taxa menor para não travar"; }
+        else if (p.Fora)
+        {
+            // v31: a taxa de fora sai da internet medida agora (70% do que chegou; menos se perdeu pacotes) e do que
+            // as últimas transmissões com este PC aguentaram. Teto: 30 Mbps em 1440p, 20 em 1080p (60 FPS bem nítidos)
+            int teto = p.Altura >= 1440 ? 30000 : p.Altura >= 1080 ? 20000 : 12000;
+            int aprendido; int.TryParse(cfg.Get("tv.foraAprendido." + ip), out aprendido);
+            var m = Medicao;
+            if (m != null && m.Ip == ip && (DateTime.Now - m.Quando).TotalMinutes < 2)
+            {
+                // O teste manda 50 Mbps. Se chegou bem menos que isso (menos de 80%), a internet de lá é MENOR que o teste: o que
+                // "se perdeu" foi o que não coube, não defeito da linha, e o que chegou É o tamanho da internet. Antes essa sobra
+                // contava como perda e a taxa caía para 40% (internet de 20 Mbps ficava com 8, quando aguenta ~14).
+                bool naoCoube = m.Pedido > 0 && m.Mbps < m.Pedido * 0.8;
+                double fator = naoCoube || m.Perda < 1 ? 0.7 : m.Perda < 3 ? 0.55 : 0.4;
+                int medido = (int)(m.Mbps * fator * 1000);
+                // PC Forte que repete quadros (minimum_fps_target 120 numa transmissão de 60 FPS) gasta ~2 Mbps a mais do que a
+                // taxa pedida: cada quadro repetido sai como 3 pacotes cheios. Sem saber ainda se aquele PC repete, conta que sim
+                if (cfg.Get("tv.foraRepete." + ip) != "0") medido -= 2000;
+                if (aprendido > 0) medido = Math.Min(medido, aprendido + aprendido / 4);
+                // piso de 2 Mbps (era 5): com internet de 5 Mbps o piso antigo pedia mais do que a linha inteira e travava tudo
+                auto = Math.Max(2000, Math.Min(teto, medido)) / 1000 * 1000;
+                p.Aviso = "internet medida: " + m + (auto < 5000 ? " (internet fraca: a imagem fica com menos definição)" : "");
+            }
+            else if (aprendido > 0) { auto = Math.Max(2000, Math.Min(teto, aprendido)); p.Aviso = "taxa aprendida com este PC"; }
+        }
         if (wifi && !p.Fora)
         {
             // Wi-Fi: a taxa sai da medição, não de um número fixo. Ponto de partida = 40% da velocidade de ligação que o
@@ -619,25 +766,13 @@ class TelaTV : Casca
                 origem = "estimado pela velocidade de ligação (o PC Forte não respondeu ao teste)";
             }
             wifiKbps = Math.Max(15000, Math.Min(110000, wifiKbps)) / 1000 * 1000;
-            // 1440p a 120 FPS nítido pede ~60 Mbps (0,5 Mbit por quadro em HEVC). Abaixo disso a imagem borra e pisca:
-            // o automático usa 60 FPS e diz qual é o gargalo. Baixa latência mantém 120 mesmo assim.
-            // medido no PC da TV: 1440p 120 FPS a 50 Mbps chegou com 118,6 FPS e 0,44% de perda: 40 Mbps já bastam
-            double minimo120 = p.Altura >= 2160 ? 90000 : p.Altura >= 1440 ? 40000 : 25000;
-            // v29: o usuário prefere 120 sempre (menus e mouse bem mais fluidos); quem quer 60 escolhe na mão ou no perfil Qualidade
-            if (false && p.Fps > 60 && wifiKbps < minimo120 && fps == "auto" && perfil != "latencia")
-            {
-                p.Fps = 60;
-                auto = Math.Min(BitrateAuto(p.Altura, 60, false), wifiKbps);
-                p.Aviso = "Wi-Fi entrega pouco para 120 FPS nítidos (" + origem + "; precisa ~" + (minimo120 / 1000) + " Mbps): usando 60 FPS";
-            }
-            else
-            {
-                // v26: medido no Forza: a 68 Mbps o Wi-Fi perdeu pacotes em rajada (1,35%, 340 IDR); a 50 Mbps, 0,3-0,75% sem rajada
-                auto = Math.Min(wifiKbps, p.Fps > 60 ? 55000 : 60000);
-                p.Aviso = "Wi-Fi " + origem;
-            }
+            // v29: o usuário prefere 120 sempre (menus e mouse bem mais fluidos); quem quer 60 escolhe na mão ou no perfil Qualidade.
+            // (Até a v28 o automático caía para 60 FPS quando o Wi-Fi entregava menos de ~40 Mbps em 1440p. v31: esse trecho,
+            // que estava desligado desde a v29, foi tirado do código; o comportamento é o mesmo da v30.)
+            // v26: medido no Forza: a 68 Mbps o Wi-Fi perdeu pacotes em rajada (1,35%, 340 IDR); a 50 Mbps, 0,3-0,75% sem rajada
+            auto = Math.Min(wifiKbps, p.Fps > 60 ? 55000 : 60000);
+            p.Aviso = "Wi-Fi " + origem;
         }
-        string br = G("bitrate", "auto");
         p.Kbps = br == "auto" ? auto : int.Parse(br);
         return p;
     }
@@ -676,9 +811,11 @@ class TelaTV : Casca
     public static string Argumentos(string ip, string app, PlanoTx p, Config cfg)
     {
         Func<string, bool, bool> B = (k, d) => { string v = cfg.Get("tv." + k); return v == "" ? d : v == "1"; };
-        Func<string, string, string> G = (k, d) => { string v = cfg.Get("tv." + k); return v == "" ? d : v; };
+        // v31: os valores do config.ini que entram na linha de comando do receptor só podem ter letras, números, ponto e
+        // traço (ex.: "5.1-surround", "H.264"). Qualquer outra coisa (arquivo mexido) vira o padrão, e não um comando a mais
+        Func<string, string, string> G = (k, d) => { string v = cfg.Get("tv." + k); return v == "" || !Regex.IsMatch(v, @"^[A-Za-z0-9.-]{1,24}$") ? d : v; };
         var a = new StringBuilder();
-        a.AppendFormat("stream \"{0}\" \"{1}\" --resolution {2}x{3} --fps {4} --bitrate {5}", ip, app, p.Largura, p.Altura, p.Fps, p.Kbps);
+        a.AppendFormat("stream \"{0}\" \"{1}\" --resolution {2}x{3} --fps {4} --bitrate {5}", Util.IpLimpo(ip) ?? "0.0.0.0", (app ?? "Desktop").Replace("\"", ""), p.Largura, p.Altura, p.Fps, p.Kbps);
         a.Append(" --display-mode " + G("exibicao", "fullscreen"));
         // V-Sync ligado: imagem sem rasgos na TV. Ritmo do quadro no Wi-Fi: segura um quadro para a imagem
         // andar lisinha mesmo quando o Wi-Fi atrasa um pacote
@@ -690,7 +827,9 @@ class TelaTV : Casca
         bool mouseRemoto = B("mouseRemoto", false), yuv444 = B("yuv444", false);
         // fora de casa = trabalho remoto: imagem suave na internet, mouse de área de trabalho
         // e cores 4:4:4 (texto mais nítido) quando a placa do PC Forte suportar
-        if (p.Fora) { vsync = true; ritmo = true; mouseRemoto = true; yuv444 = true; }
+        // v31: de fora o mouse de área de trabalho e as cores 4:4:4 seguem as Configurações (padrão: mouse de área de
+        // trabalho; 4:4:4 só com internet de 25 Mbps ou mais, senão a taxa vai para os 60 FPS lisos dos jogos)
+        if (p.Fora) { vsync = true; ritmo = true; mouseRemoto = B("mouseRemoto", true); yuv444 = B("yuv444", p.Kbps >= 25000); }
         // perfil Baixa latência: sem esperar a TV (V-Sync) e sem segurar quadro (ritmo): resposta mais rápida,
         // pode aparecer algum rasgo na imagem. Qualidade máxima: imagem lisa, segura um quadro
         else if (G("perfil", "auto") == "latencia") { vsync = false; ritmo = false; }
@@ -718,6 +857,10 @@ class TelaTV : Casca
         a.Append(B("controleFundo", false) ? " --background-gamepad" : " --no-background-gamepad");
         a.Append(" --video-decoder " + G("decodificador", "auto"));
         a.Append(" --video-codec " + G("codec", "auto"));
+        // v31: o Tailscale carrega pacotes de no máximo 1280 bytes; o receptor trata o endereço 100.x como rede de casa e mandava
+        // pacotes de vídeo de ~1400 bytes, que a rede quebrava em dois pedaços (perder qualquer um perdia o pacote inteiro).
+        // Com 1184 cada pacote de vídeo cabe inteiro: menos perdas e engasgos de fora
+        if (Util.Tailscale(ip)) a.Append(" --packet-size 1184");
         a.Append(yuv444 ? " --yuv444" : " --no-yuv444");
         a.Append(B("manterTela", true) ? " --keep-awake" : " --no-keep-awake");
         a.Append(B("stats", false) ? " --performance-overlay" : " --no-performance-overlay");
@@ -799,7 +942,7 @@ class TelaTV : Casca
             {
                 var r = TesteRede.Medir(forte.Ip, 160, 1500);
                 if (r != null) Medicao = r;
-                try { BeginInvoke((Action)(() => { bMedir.Enabled = true; lMed.Text = r != null ? "Teste até " + forte.Nome + ": " + r + ". Taxa de jogo segura: ~" + (int)(r.Mbps * (r.Perda < 1 ? 0.75 : 0.6)) + " Mbps" : "O PC Forte não respondeu (ele precisa do TELAR v19 ou mais novo)."; })); } catch { }
+                try { BeginInvoke((Action)(() => { bMedir.Enabled = true; lMed.Text = r != null ? "Teste até " + forte.Nome + ": " + r + ". Taxa de jogo segura: ~" + (int)(r.Mbps * (r.Perda < 1 ? 0.75 : 0.6)) + " Mbps" : "O PC Forte não respondeu. Se você mediu várias vezes seguidas, espere 1 minuto (o PC Forte aceita no máximo 4 testes por minuto). Senão, confira se o TELAR está aberto lá."; })); } catch { }
             });
         };
         sE.Controls.Add(bMedir);

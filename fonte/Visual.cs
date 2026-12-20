@@ -129,7 +129,9 @@ class Cartao : Control
             }
             else if (Icone == Desenho.Ok)
             {
-                g.DrawLines(new Pen(Color.White, 6), new[] { new PointF(cx - 14, cy), new PointF(cx - 4, cy + 10), new PointF(cx + 16, cy - 12) });
+                // v31: a caneta é devolvida ao Windows depois de usar (antes ficava uma solta a cada vez que o botão era desenhado)
+                using (var certo = new Pen(Color.White, 6))
+                    g.DrawLines(certo, new[] { new PointF(cx - 14, cy), new PointF(cx - 4, cy + 10), new PointF(cx + 16, cy - 12) });
             }
         }
     }

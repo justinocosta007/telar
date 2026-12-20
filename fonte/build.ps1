@@ -41,10 +41,30 @@ $w.Write([UInt16]1); $w.Write([UInt16]32); $w.Write([UInt32]$png.Length); $w.Wri
 $w.Write($png); $w.Flush()
 [System.IO.File]::WriteAllBytes("$src\TELAR.ico", $ico.ToArray())
 
+# v31: chave de publicação. A privada fica SÓ neste PC (fora do OneDrive e do GitHub); a pública vai dentro do TELAR
+# e confere cada atualização antes de instalar. Guarde uma cópia da privada num pendrive: sem ela, as próximas versões
+# não atualizam sozinhas nos outros PCs (aí é preciso rodar o TELAR-Setup.exe de novo em cada um).
+$chaves = Join-Path $env:LOCALAPPDATA 'TELAR-publicacao'
+$privada = Join-Path $chaves 'chave-privada.xml'
+New-Item -ItemType Directory -Force $chaves | Out-Null
+if (-not (Test-Path $privada)) {
+  $nova = New-Object System.Security.Cryptography.RSACryptoServiceProvider 3072
+  $nova.PersistKeyInCsp = $false
+  [IO.File]::WriteAllText($privada, $nova.ToXmlString($true))
+  "Chave de publicação criada em $privada  (GUARDE UMA CÓPIA EM PENDRIVE)"
+}
+$csp = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+$csp.PersistKeyInCsp = $false
+$csp.FromXmlString([IO.File]::ReadAllText($privada))
+$assinador = New-Object System.Security.Cryptography.RSACng
+$assinador.ImportParameters($csp.ExportParameters($true))
+$publica = $csp.ToXmlString($false)
+[IO.File]::WriteAllText("$src\ChavePublica.cs", "// gerado pelo build.ps1: chave pública que confere as atualizações do TELAR (a privada nunca sai do PC que publica)`r`nstatic class ChaveAtualizacao { public const string Publica = `"$publica`"; }`r`n", (New-Object Text.UTF8Encoding($false)))
+
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$root\TELAR.exe" "/win32icon:$src\TELAR.ico" "/resource:$root\motores\tela\MttVDD.dll,tela.MttVDD.dll" "/resource:$root\motores\tela\MttVDD.inf,tela.MttVDD.inf" "/resource:$root\motores\tela\MttVDD.cat,tela.MttVDD.cat" `
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.ServiceProcess.dll `
-  /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs"
+  /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs" "$src\ChavePublica.cs"
 if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar" }
 "OK: $root\TELAR.exe"
 
@@ -68,7 +88,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 /main:Setup "/out:$root\TELAR-Setup.exe" "/win32icon:$src\TELAR.ico" "/win32manifest:$src\setup.manifest" `
   "/resource:$payload,payload.zip" "/resource:$root\motores\tela\MttVDD.dll,tela.MttVDD.dll" "/resource:$root\motores\tela\MttVDD.inf,tela.MttVDD.inf" "/resource:$root\motores\tela\MttVDD.cat,tela.MttVDD.cat" `
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.ServiceProcess.dll `
-  /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs" "$src\Setup.cs"
+  /r:System.Security.dll /r:Microsoft.CSharp.dll /r:System.Core.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "$src\Telar.cs" "$src\Visual.cs" "$src\TelaTV.cs" "$src\Setup.cs" "$src\ChavePublica.cs"
 if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o instalador" }
 "OK: $root\TELAR-Setup.exe ($([math]::Round((Get-Item "$root\TELAR-Setup.exe").Length/1MB,1)) MB)"
 
@@ -76,5 +96,12 @@ if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o instalador" }
 $versao = [int]([regex]::Match((Get-Content "$src\Telar.cs" -Raw), 'const int Versao = (\d+)').Groups[1].Value)
 New-Item -ItemType Directory -Force "$root\site" | Out-Null
 Copy-Item "$root\TELAR.exe" "$root\site\telar.exe" -Force
-[IO.File]::WriteAllText("$root\site\version.json", "{`"version`": $versao, `"exe`": `"telar.exe`"}", (New-Object Text.UTF8Encoding($false)))
-"site\ pronto (versão $versao)"
+# v31: version.json assinado: versão + SHA-256 do telar.exe e do instalador
+$exeSha = (Get-FileHash "$root\site\telar.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+$setupSha = (Get-FileHash "$root\TELAR-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+$dados = [Text.Encoding]::UTF8.GetBytes("TELAR|$versao|$exeSha|$setupSha")
+$assinatura = $assinador.SignData($dados, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+if (-not $csp.VerifyData($dados, $assinatura, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw "A assinatura não conferiu" }
+$sig = [Convert]::ToBase64String($assinatura)
+[IO.File]::WriteAllText("$root\site\version.json", "{`"version`": $versao, `"exe`": `"telar.exe`", `"sha256`": `"$exeSha`", `"setup_sha256`": `"$setupSha`", `"sig`": `"$sig`"}", (New-Object Text.UTF8Encoding($false)))
+"site\ pronto (versão $versao, assinada)"
